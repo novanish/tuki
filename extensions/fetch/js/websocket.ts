@@ -2,7 +2,7 @@
 import { primordials } from 'tuki:core/primordials';
 import { lazyModule } from 'tuki:core/lazy';
 import { Event, EventTarget, MessageEvent } from 'tuki:events/interfaces';
-import { defineInterface, requiredArguments } from 'tuki:webidl/interfaces';
+import { defineInterface, isObject, requiredArguments } from 'tuki:webidl/interfaces';
 import { urlGet, urlParse, urlSet } from 'tuki:url/ops';
 import { utf8ByteLength } from 'tuki:encoding/ops';
 import type { Blob } from 'tuki:blob/private';
@@ -21,6 +21,7 @@ const {
     ArrayPrototypeIncludes,
     DOMException,
     ObjectDefineProperty,
+    ReflectApply,
     StringPrototypeCharCodeAt,
     SymbolIterator,
     TypedArrayBuffer,
@@ -73,7 +74,7 @@ function validProtocol(protocol: string): boolean {
 
 function normalizeURL(value: string): [string, string] {
     const parsed = urlParse(value);
-    if (parsed === null) throw syntaxError('Invalid WebSocket URL');
+    if (parsed === undefined) throw syntaxError('Invalid WebSocket URL');
     const scheme = urlGet(parsed, 'protocol');
     if (scheme === 'http:') urlSet(parsed, 'protocol', 'ws:');
     else if (scheme === 'https:') urlSet(parsed, 'protocol', 'wss:');
@@ -169,22 +170,28 @@ export class WebSocket extends EventTarget {
         super();
         requiredArguments(arguments.length, 1, "Failed to construct 'WebSocket'");
         const convert = loadConversions();
-        const normalized = normalizeURL(convert.toUSVString(url, 'WebSocket URL'));
-        this.#url = normalized[0];
-        this.#origin = normalized[1];
-
+        const value = convert.toUSVString(url, 'WebSocket URL');
         let list: string[];
         if (protocols === undefined) {
             list = [];
-        } else if (
-            protocols !== null &&
-            (typeof protocols === 'object' || typeof protocols === 'function') &&
-            (protocols as any)[SymbolIterator] !== undefined
-        ) {
-            list = convert.toSequence(protocols, convert.toDOMString, 'WebSocket protocols');
         } else {
-            list = [convert.toDOMString(protocols, 'WebSocket protocols')];
+            // Select the sequence member of the Web IDL union using a single GetMethod.
+            const method = isObject(protocols) ? protocols[SymbolIterator] : undefined;
+            if (method !== undefined && method !== null) {
+                const iterable = {
+                    [SymbolIterator]() {
+                        return ReflectApply(method, protocols, []);
+                    },
+                };
+                list = convert.toSequence(iterable, convert.toDOMString, 'WebSocket protocols');
+            } else {
+                list = [convert.toDOMString(protocols, 'WebSocket protocols')];
+            }
         }
+
+        const normalized = normalizeURL(value);
+        this.#url = normalized[0];
+        this.#origin = normalized[1];
         const seen: string[] = [];
         for (let i = 0; i < list.length; i++) {
             if (!validProtocol(list[i]) || ArrayPrototypeIncludes(seen, list[i])) {
