@@ -23,6 +23,7 @@ const {
     ReflectApply,
     StringPrototypeEndsWith,
     StringPrototypeStartsWith,
+    SymbolDispose,
     TypeError,
 } = primordials;
 type Callback<T, A extends unknown[]> = (...args: A) => T;
@@ -90,6 +91,10 @@ export class AsyncLocalStorage<T = unknown> {
         return this.run(undefined, callback, ...args);
     }
 
+    withScope(store: T): RunScope<T> {
+        return new RunScope(this, store);
+    }
+
     static bind<F extends Function>(fn: F): F {
         return bindContext(capture(), fn);
     }
@@ -105,6 +110,28 @@ export class AsyncLocalStorage<T = unknown> {
     // Retain Tuki's existing instance alias.
     snapshot() {
         return AsyncLocalStorage.snapshot();
+    }
+}
+
+class RunScope<T> {
+    #previous: T | undefined;
+    #storage: AsyncLocalStorage<T>;
+    #disposed = false;
+
+    constructor(storage: AsyncLocalStorage<T>, store: T) {
+        this.#storage = storage;
+        this.#previous = storage.getStore();
+        storage.enterWith(store);
+    }
+
+    dispose(): void {
+        if (this.#disposed) return;
+        this.#disposed = true;
+        this.#storage.enterWith(this.#previous);
+    }
+
+    [SymbolDispose](): void {
+        this.dispose();
     }
 }
 
