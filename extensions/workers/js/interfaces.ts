@@ -28,6 +28,7 @@ import {
     workerSpawnWeb,
     workerScopeClose,
     workerRegisterPorts,
+    workerIsUntransferable,
 } from 'tuki:workers/ops';
 import { defineGlobal } from 'tuki:core/bootstrap';
 import { queueMicrotask } from 'tuki:core/microtasks';
@@ -137,6 +138,13 @@ export function transferables(options: unknown): Transfer {
 
     for (let index = 0; index < list.length; index++) {
         const value = list[index];
+        if (
+            value !== null &&
+            (typeof value === 'object' || typeof value === 'function') &&
+            workerIsUntransferable(value)
+        ) {
+            throw new DOMException('Cannot transfer object of unsupported type.', 'DataCloneError');
+        }
         const id =
             typeof value === 'object' && value !== null
                 ? WeakMapPrototypeGet(portIds, value)

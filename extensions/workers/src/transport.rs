@@ -647,6 +647,11 @@ pub fn worker_info<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
     Ok(out)
 }
 #[op]
+pub fn worker_is_untransferable(object: Object<'_>) -> Result<bool> {
+    tuki_core::structured_data::is_marked_untransferable(object)
+}
+
+#[op]
 pub fn worker_channel(ctx: Ctx<'_>) -> Result<Vec<u32>> {
     let a = Arc::new(Mailbox::default());
     let b = Arc::new(Mailbox::default());

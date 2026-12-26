@@ -23,6 +23,7 @@ declare module 'tuki:workers/ops' {
         /** Node's requested `resourceLimits`, in `kResourceLimitNames` order. */
         resourceLimits?: number[];
     };
+    export function workerIsUntransferable(object: object): boolean;
     export function workerChannel(): [number, number];
     export function workerBroadcast(name: string): number;
     export function workerSend(
