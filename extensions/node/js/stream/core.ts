@@ -1305,7 +1305,8 @@ class WritableImpl extends StreamImpl {
         return this._writableState.objectMode;
     }
     get writableNeedDrain() {
-        return this._writableState.needDrain;
+        const s = this._writableState;
+        return !this.destroyed && !s.ending && s.needDrain;
     }
     get writableCorked() {
         return this._writableState.corked;
