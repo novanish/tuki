@@ -89,10 +89,18 @@ impl PermissionDescriptor {
     }
 
     pub fn new(kind: PermissionKind, resource: &str) -> io::Result<Self> {
-        Self::new_at(kind, resource, &std::env::current_dir()?)
+        Self::new_with_base(kind, resource, None)
     }
 
     pub fn new_at(kind: PermissionKind, resource: &str, base: &Path) -> io::Result<Self> {
+        Self::new_with_base(kind, resource, Some(base))
+    }
+
+    fn new_with_base(
+        kind: PermissionKind,
+        resource: &str,
+        base: Option<&Path>,
+    ) -> io::Result<Self> {
         use PermissionKind::*;
         if resource.is_empty() || resource.contains('\0') {
             return Err(invalid("Empty permission resource or embedded NUL"));
@@ -100,7 +108,14 @@ impl PermissionDescriptor {
 
         let resource = match kind {
             Read | Write | Run | Ffi | Addons | Import => {
-                let path = base.join(resource);
+                let path = Path::new(resource);
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else if let Some(base) = base {
+                    base.join(path)
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
                 if !path.is_absolute() {
                     return Err(invalid("Permission base must be an absolute path"));
                 }
@@ -833,6 +848,53 @@ mod tests {
             .deny(denied)
             .build();
         assert!(!policy.query(&alias).granted());
+    }
+
+    // Linux permits removing the current directory, so getcwd can fail while
+    // absolute paths and unrelated OS resources remain usable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descriptors_without_relative_paths_do_not_need_cwd() {
+        const CHILD: &str = "TUKI_TEST_DELETED_CWD";
+        if std::env::var_os(CHILD).is_some() {
+            let directory = std::env::current_dir().unwrap();
+            let absolute = directory.parent().unwrap().join("absolute");
+            let absolute = absolute.to_str().unwrap();
+            let resources = [
+                (PermissionKind::Env, "PUBLIC"),
+                (PermissionKind::Net, "localhost:80"),
+                (PermissionKind::Sys, "hostname"),
+                (PermissionKind::Read, absolute),
+            ];
+            let mut builder = PermissionsContainer::builder();
+            for (kind, resource) in resources {
+                builder = builder.allow(desc(kind, resource));
+            }
+            let policy = builder.build();
+            std::fs::remove_dir(directory).unwrap();
+            assert!(std::env::current_dir().is_err());
+
+            for (kind, resource) in resources {
+                assert!(policy.query(&desc(kind, resource)).granted());
+            }
+            assert!(PermissionDescriptor::new(PermissionKind::Read, "relative").is_err());
+            return;
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("tuki-permissions-cwd-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::descriptors_without_relative_paths_do_not_need_cwd",
+            ])
+            .env(CHILD, "1")
+            .current_dir(&directory)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir(&directory);
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
