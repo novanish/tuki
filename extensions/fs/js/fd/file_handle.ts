@@ -90,11 +90,12 @@ export class FileHandle extends Emitter {
     readFile(options?: any) {
         return this.#run((id) => path.readFileAsync(id, options));
     }
+    // Node validates flush but only syncs automatically when the promise API opens the file.
     writeFile(data: any, options?: any) {
-        return this.#run((id) => path.writeFileAsync(id, data, options));
+        return this.#run((id) => path.writeFileAsync(id, data, options, false));
     }
     appendFile(data: any, options?: any) {
-        return this.#run((id) => path.appendFileAsync(id, data, options));
+        return this.#run((id) => path.appendFileAsync(id, data, options, false));
     }
     stat(options?: any) {
         return this.#run((id) => fd.fstatAsync(id, options));

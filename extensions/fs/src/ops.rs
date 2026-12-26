@@ -105,6 +105,7 @@ fn write_file(
     bytes: &[u8],
     flags: i32,
     mode: u32,
+    flush: bool,
 ) -> FsResult<()> {
     if embedded::embedded(vfs, Path::new(path)).is_some() {
         return Err(FsError::new(
@@ -117,7 +118,12 @@ fn write_file(
     let mut file = access.open(Path::new(path), || open(Path::new(path), flags, mode))?;
 
     file.write_all(bytes)
-        .map_err(|error| FsError::without_path(error, "write"))
+        .map_err(|error| FsError::without_path(error, "write"))?;
+    if flush {
+        file.sync_all()
+            .map_err(|error| FsError::without_path(error, "fsync"))?;
+    }
+    Ok(())
 }
 
 /// Reads a whole file. Reading a directory fails in `read`, as in Node.
@@ -227,6 +233,7 @@ pub fn write_file_sync<'js>(
     bytes: Uint8Array<'js>,
     flags: i32,
     mode: u32,
+    flush: bool,
 ) -> Result<()> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
@@ -242,7 +249,7 @@ pub fn write_file_sync<'js>(
     // work runs while the rooted bytes are borrowed.
     let result = unsafe {
         with_bytes(&bytes, |bytes| {
-            write_file(&access, vfs.as_deref(), &path, bytes, flags, mode)
+            write_file(&access, vfs.as_deref(), &path, bytes, flags, mode, flush)
         })
     }?;
 
@@ -256,6 +263,7 @@ pub fn write_file_async<'js>(
     bytes: Bytes,
     flags: i32,
     mode: u32,
+    flush: bool,
 ) -> Result<Promise<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
@@ -277,6 +285,7 @@ pub fn write_file_async<'js>(
                 &bytes.0,
                 flags,
                 mode,
+                flush,
             ))
         })
         .await

@@ -1123,12 +1123,15 @@ function writeFileArguments(path, data, options, defaults) {
     const bytes = writeData(data, options.encoding);
     const flags = stringToFlags(options.flag || defaults.flag);
     const mode = parseFileMode(options.mode, 'mode', 0o666);
+    const flush = options.flush ?? false;
+    validateBoolean(flush, 'options.flush');
 
     return [
         typeof path === 'number' ? validateFd(path) : getValidatedPath(path),
         bytes,
         flags,
         mode,
+        flush,
     ] as const;
 }
 
@@ -1138,28 +1141,48 @@ function writeSync(path, data, options, defaults) {
     const bytes = write[1];
     const flags = write[2];
     const mode = write[3];
+    const flush = write[4];
 
     try {
-        if (typeof validated === 'number') fdSync(validated, 'writeFile', -1, 0, 0, bytes);
-        else nativeWriteFileSync(validated, bytes, flags, mode);
+        if (typeof validated === 'number') {
+            fdSync(validated, 'writeFile', -1, 0, 0, bytes);
+            if (flush) fdSync(validated, 'fsync', -1, 0, 0, new primordials.Uint8Array(0));
+        } else {
+            nativeWriteFileSync(validated, bytes, flags, mode, flush);
+        }
     } catch (error) {
         rethrowFsError(error);
     }
 }
 
-function writeAsync(path, data, options, defaults) {
+function writeAsync(path, data, options, defaults, flushDescriptor: boolean) {
     const write = writeFileArguments(path, data, options, defaults);
     const validated = write[0];
     const bytes = write[1];
     const flags = write[2];
     const mode = write[3];
+    const flush = write[4];
+
+    if (typeof validated === 'number') {
+        const written = PromisePrototypeThen(
+            fsPromise(() => fdAsync(validated, 'writeFile', -1, 0, 0, bytes)),
+            undefined,
+            rethrowFsError,
+        );
+        if (!flush || !flushDescriptor) return written;
+        return then(written, () =>
+            PromisePrototypeThen(
+                fsPromise(() =>
+                    fdAsync(validated, 'fsync', -1, 0, 0, new primordials.Uint8Array(0)),
+                ),
+                undefined,
+                rethrowFsError,
+            ),
+        );
+    }
 
     return PromisePrototypeThen(
-        fsPromise(() =>
-            typeof validated === 'number'
-                ? fdAsync(validated, 'writeFile', -1, 0, 0, bytes)
-                : nativeWriteFileAsync(validated, bytes, flags, mode),
-        ),
+        fsPromise(() => nativeWriteFileAsync(validated, bytes, flags, mode, flush)),
         undefined,
         rethrowFsError,
     );
@@ -1169,14 +1192,14 @@ export function writeFileSync(path, data, options) {
     writeSync(path, data, options, writeFileDefaults);
 }
 
-export function writeFileAsync(path, data, options) {
-    return writeAsync(path, data, options, writeFileDefaults);
+export function writeFileAsync(path, data, options, flushDescriptor = true) {
+    return writeAsync(path, data, options, writeFileDefaults, flushDescriptor);
 }
 
 export function appendFileSync(path, data, options) {
     writeSync(path, data, options, appendFileDefaults);
 }
 
-export function appendFileAsync(path, data, options) {
-    return writeAsync(path, data, options, appendFileDefaults);
+export function appendFileAsync(path, data, options, flushDescriptor = true) {
+    return writeAsync(path, data, options, appendFileDefaults, flushDescriptor);
 }
