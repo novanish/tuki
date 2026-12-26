@@ -326,7 +326,15 @@ export function moveMessagePortToContext(_port: MessagePort, _context: unknown):
 export function receiveMessageOnPort(
     port: MessagePort | BroadcastChannel,
 ): { message: unknown } | undefined {
-    return receiveMessage(port);
+    const result = receiveMessage(port);
+    if (result === null) {
+        throw codedError(
+            TypeError,
+            'ERR_INVALID_ARG_TYPE',
+            'The "port" argument must be a MessagePort instance',
+        );
+    }
+    return result;
 }
 export async function postMessageToThread(
     _id: number,

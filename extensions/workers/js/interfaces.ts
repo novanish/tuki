@@ -505,11 +505,11 @@ export function createMessagePort(id: number): MessagePort {
 
 workerRegisterPorts(portIds, createMessagePort, detachMessagePort);
 
-// Node's receiveMessageOnPort().
-export function receiveMessage(port: unknown): { message: unknown } | undefined {
-    if (typeof port !== 'object' || port === null) return undefined;
+// Node's receiveMessageOnPort(). Null distinguishes an invalid receiver from an empty port.
+export function receiveMessage(port: unknown): { message: unknown } | undefined | null {
+    if (typeof port !== 'object' || port === null) return null;
     const receiver = receiverOfPort(port) ?? receiverOfBroadcastChannel(port);
-    if (receiver === undefined) return undefined;
+    if (receiver === undefined) return null;
     const packet = receiver.take();
     if (packet?.kind === 'message') return { message: packet.value };
     return undefined;
