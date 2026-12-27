@@ -3,6 +3,7 @@
 //! The interfaces are JavaScript. Rust parses `multipart/form-data` bodies so that file
 //! entries share the body bytes instead of copying them.
 
+mod embedded;
 mod http;
 mod multipart;
 pub mod websocket;
@@ -12,6 +13,7 @@ use websocket::{
     websocket_pause, websocket_send,
 };
 
+use embedded::embedded_request_body;
 use http::{fetch_abort, fetch_abort_handle, fetch_send};
 
 use tuki_blob::{BlobData, BlobHandle, create_handle};
@@ -103,13 +105,14 @@ extension! {
     grants = ["http"],
     dependencies = ["webidl", "events", "encoding", "url", "streams", "blob", "tls"],
     state = http::initialize,
-    ops = [fetch_mark_uncloneable, multipart_boundary, multipart_parse, fetch_abort_handle, fetch_abort, fetch_send, websocket_connect, websocket_control, websocket_pause, websocket_send, websocket_close, websocket_abort, websocket_buffered],
+    ops = [embedded_request_body, fetch_mark_uncloneable, multipart_boundary, multipart_parse, fetch_abort_handle, fetch_abort, fetch_send, websocket_connect, websocket_control, websocket_pause, websocket_send, websocket_close, websocket_abort, websocket_buffered],
     modules = {
         tuki {
             Private "fetch/headers" => ts("headers.ts"),
             Private "fetch/mime" => ts("mime.ts"),
             Private "fetch/body" => ts("body.ts"),
             Private "fetch/interfaces" => ts("interfaces.ts"),
+            Private "fetch/embedded" => ts("embedded.ts"),
             Private "fetch/bootstrap" => ts("bootstrap.ts"),
             Private "fetch/http" => ts("http.ts"),
             Private "fetch/event_source" => ts("event_source.ts"),

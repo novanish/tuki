@@ -60,5 +60,6 @@ tuki-udp = { path = "../../extensions/udp", optional = true }
 tuki-wasm = { path = "../../extensions/wasm", optional = true }
 
 [dev-dependencies]
+futures-core = "0.3"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tuki-test-extension = { path = "../../tests/extension-fixture" }

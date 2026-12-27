@@ -4129,6 +4129,7 @@ name = "tuki-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "futures-core",
  "http",
  "libc",
  "libjs-sys",
@@ -4332,6 +4333,7 @@ dependencies = [
 name = "tuki-runtime"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "tokio",
  "tuki-blob",
  "tuki-console",
