@@ -177,10 +177,17 @@ else:
             attributes = ctypes.create_string_buffer(size.value)
             checked(k32.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)))
             try:
-                checked(k32.UpdateProcThreadAttribute(attributes, 0, 0x00020016,
-                                                     self.console, ctypes.sizeof(HANDLE), None, None))
+                checked(k32.UpdateProcThreadAttribute(
+                    attributes, 0, 0x00020016, ctypes.c_void_p(self.console.value),
+                    ctypes.sizeof(HANDLE), None, None))
                 startup = STARTUPINFOEX()
                 startup.StartupInfo.cb = ctypes.sizeof(startup)
+                # Without STARTF_USESTDHANDLES the child inherits the runner console,
+                # so ConPTY never receives the REPL prompt or permission dialog.
+                startup.StartupInfo.dwFlags |= 0x00000100
+                startup.StartupInfo.hStdInput = None
+                startup.StartupInfo.hStdOutput = None
+                startup.StartupInfo.hStdError = None
                 startup.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
                 process = PROCESS_INFORMATION()
                 command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
@@ -201,7 +208,11 @@ else:
                 if ctypes.get_last_error() == 109:
                     return b""
                 raise ctypes.WinError(ctypes.get_last_error())
-            return data.raw[:count.value]
+            chunk = data.raw[:count.value]
+            # ConPTY waits for a cursor-position reply before some sessions continue.
+            if b"\x1b[6n" in chunk:
+                self.write(b"\x1b[1;1R")
+            return chunk
 
         def write(self, data):
             count = w.DWORD()
