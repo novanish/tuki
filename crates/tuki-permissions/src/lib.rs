@@ -611,9 +611,7 @@ impl PermissionsContainer {
         context: impl FnOnce() -> (Option<String>, Vec<PermissionFrame>),
     ) -> PermissionStatus {
         let status = self.query(descriptor);
-        if status.state != PermissionState::Prompt
-            || (descriptor.kind == PermissionKind::NetListen && status.partial)
-        {
+        if status.state != PermissionState::Prompt {
             return status;
         }
 
@@ -632,9 +630,7 @@ impl PermissionsContainer {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let status = self.query(descriptor);
-        if status.state != PermissionState::Prompt
-            || (descriptor.kind == PermissionKind::NetListen && status.partial)
-        {
+        if status.state != PermissionState::Prompt {
             return status;
         }
         let revision = self.lock().revision;

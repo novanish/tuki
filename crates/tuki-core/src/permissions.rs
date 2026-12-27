@@ -129,7 +129,11 @@ pub fn check_resolved_net(
     if policy.explicitly_denies(&descriptor)
         || (kind == PermissionKind::NetListen
             && address.ip().is_unspecified()
-            && !matches!(host, "0.0.0.0" | "::" | "[::]"))
+            && !host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified()))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
