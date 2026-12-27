@@ -953,8 +953,12 @@ fn worker_permissions(
                     let value = value.as_str().ok_or_else(|| {
                         Error::type_error("Expected a permission resource string")
                     })?;
-                    let descriptor = PermissionDescriptor::new(kind, value)
-                        .map_err(|error| Error::type_error(error.to_string()))?;
+                    let descriptor = if deny {
+                        PermissionDescriptor::new_denial(kind, value)
+                    } else {
+                        PermissionDescriptor::new(kind, value)
+                    }
+                    .map_err(|error| Error::type_error(error.to_string()))?;
                     builder = add(builder, descriptor);
                 }
             }

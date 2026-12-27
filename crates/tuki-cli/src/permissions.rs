@@ -135,6 +135,7 @@ fn descriptor(
     kind: PermissionKind,
     value: &str,
     base: &Path,
+    deny: bool,
 ) -> Result<PermissionDescriptor, String> {
     if value.is_empty() {
         return Ok(PermissionDescriptor::category(kind));
@@ -160,8 +161,12 @@ fn descriptor(
         Some(path) => path.to_str().ok_or("Permission path must be Unicode")?,
         None => value,
     };
-    PermissionDescriptor::new_at(kind, value, base)
-        .map_err(|error| format!("Invalid {} permission: {error}", kind.as_str()))
+    if deny {
+        PermissionDescriptor::new_denial_at(kind, value, base)
+    } else {
+        PermissionDescriptor::new_at(kind, value, base)
+    }
+    .map_err(|error| format!("Invalid {} permission: {error}", kind.as_str()))
 }
 
 fn rule(
@@ -191,7 +196,7 @@ fn add_scope(
                 if value.is_empty() {
                     return Err("Empty permission resource".into());
                 }
-                builder = rule(builder, descriptor(kind, value, base)?, deny);
+                builder = rule(builder, descriptor(kind, value, base, deny)?, deny);
             }
         }
     };
@@ -213,7 +218,7 @@ fn add_cli(
                 if value.is_empty() {
                     return Err("Empty permission resource".into());
                 }
-                builder = rule(builder, descriptor(kind, value, base)?, deny);
+                builder = rule(builder, descriptor(kind, value, base, deny)?, deny);
             }
         }
     }

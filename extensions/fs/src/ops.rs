@@ -162,6 +162,20 @@ pub(crate) fn reads(flags: i32) -> bool {
     }
 }
 
+fn open_access_mode(flags: i32) -> tuki_core::permissions::PathAccess {
+    use tuki_core::permissions::PathAccess;
+    #[cfg(unix)]
+    let entry = flags & libc::O_NOFOLLOW != 0
+        || flags & (libc::O_CREAT | libc::O_EXCL) == (libc::O_CREAT | libc::O_EXCL);
+    #[cfg(windows)]
+    let entry = flags & (CREAT | EXCL) == (CREAT | EXCL);
+    if entry {
+        PathAccess::Entry
+    } else {
+        PathAccess::Follow
+    }
+}
+
 /// Check all capabilities granted by open flags. A nominal read may truncate a
 /// file and a nominal write may open a descriptor for reading.
 pub(crate) fn check_open_permissions(
@@ -173,10 +187,22 @@ pub(crate) fn check_open_permissions(
 ) -> Result<()> {
     use tuki_core::permissions::PermissionKind;
     if reads(flags) {
-        access.check(ctx, PermissionKind::Read, path, api)?;
+        access.check_path(
+            ctx,
+            PermissionKind::Read,
+            path,
+            open_access_mode(flags),
+            api,
+        )?;
     }
     if embedded::writes(flags) {
-        access.check(ctx, PermissionKind::Write, path, api)?;
+        access.check_path(
+            ctx,
+            PermissionKind::Write,
+            path,
+            open_access_mode(flags),
+            api,
+        )?;
     }
     Ok(())
 }
@@ -189,10 +215,11 @@ fn join_error(error: tokio::task::JoinError) -> String {
 pub fn read_file_sync<'js>(ctx: Ctx<'js>, path: String, flags: i32) -> Result<Value<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Read,
         &path,
+        open_access_mode(flags),
         "read_file_sync",
     )?;
     check_open_permissions(ctx, &path, flags, "read_file_sync", &mut access)?;
@@ -208,10 +235,11 @@ pub fn read_file_sync<'js>(ctx: Ctx<'js>, path: String, flags: i32) -> Result<Va
 pub fn read_file_async<'js>(ctx: Ctx<'js>, path: String, flags: i32) -> Result<Promise<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Read,
         &path,
+        open_access_mode(flags),
         "read_file_async",
     )?;
     check_open_permissions(ctx, &path, flags, "read_file_async", &mut access)?;
@@ -237,10 +265,11 @@ pub fn write_file_sync<'js>(
 ) -> Result<()> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
+        open_access_mode(flags),
         "write_file_sync",
     )?;
     check_open_permissions(ctx, &path, flags, "write_file_sync", &mut access)?;
@@ -267,10 +296,11 @@ pub fn write_file_async<'js>(
 ) -> Result<Promise<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
+        open_access_mode(flags),
         "write_file_async",
     )?;
     check_open_permissions(ctx, &path, flags, "write_file_async", &mut access)?;

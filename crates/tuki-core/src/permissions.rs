@@ -72,11 +72,21 @@ pub fn check_category(ctx: Ctx<'_>, kind: PermissionKind, api: &str) -> Result<(
 }
 
 pub fn check_resource(ctx: Ctx<'_>, kind: PermissionKind, resource: &str, api: &str) -> Result<()> {
+    check_path(ctx, kind, resource, PathAccess::Follow, api)
+}
+
+pub fn check_path(
+    ctx: Ctx<'_>,
+    kind: PermissionKind,
+    resource: &str,
+    access: PathAccess,
+    api: &str,
+) -> Result<()> {
     let permissions = current(ctx)?;
     if permissions.allows_all(kind) {
         return Ok(());
     }
-    let descriptor = PermissionDescriptor::new(kind, resource)
+    let descriptor = PermissionDescriptor::new_path(kind, resource, access)
         .map_err(|error| Error::message(error.to_string()).with_code("ERR_ACCESS_DENIED"))?;
     permissions
         .check(&descriptor, || origin(ctx, api))

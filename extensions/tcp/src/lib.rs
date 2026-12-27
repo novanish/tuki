@@ -1013,18 +1013,23 @@ fn tcp_bind_path<'js>(
     let policy = tuki_core::permissions::current(ctx)?;
     #[cfg(unix)]
     let path = if policy.is_enabled() {
-        std::path::absolute(path)?
-            .into_os_string()
+        let path = if std::path::Path::new(&path).is_absolute() {
+            std::path::PathBuf::from(path)
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        path.into_os_string()
             .into_string()
             .map_err(|_| Error::type_error("Invalid socket path"))?
     } else {
         path
     };
     #[cfg(unix)]
-    tuki_core::permissions::check_resource(
+    tuki_core::permissions::check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
+        tuki_core::permissions::PathAccess::Entry,
         "net.listen",
     )?;
     ops::spawn(ctx, async move {
@@ -1035,17 +1040,29 @@ fn tcp_bind_path<'js>(
                 .unwrap_or_else(|e| e.into_inner())
         });
         #[cfg(unix)]
-        if !policy.allows_all(tuki_core::permissions::PermissionKind::Write) {
-            let descriptor = tuki_core::permissions::PermissionDescriptor::new(
+        let entry = if !policy.allows_all(tuki_core::permissions::PermissionKind::Write) {
+            let descriptor = tuki_core::permissions::PermissionDescriptor::new_path(
                 tuki_core::permissions::PermissionKind::Write,
                 &path,
+                tuki_core::permissions::PathAccess::Entry,
             )
             .map_err(|e| e.to_string())?;
             if !policy.query(&descriptor).granted() {
                 return Err(format!("Requires {descriptor}"));
             }
-        }
-        let result = stream::bind_path(&path, backlog, readable_all, writable_all).map(Bound);
+            Some(descriptor)
+        } else {
+            None
+        };
+        let result = stream::bind_path(
+            &path,
+            backlog,
+            readable_all,
+            writable_all,
+            #[cfg(unix)]
+            entry,
+        )
+        .map(Bound);
         Ok::<_, String>(Io(result))
     })
 }

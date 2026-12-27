@@ -181,6 +181,7 @@ pub enum Listener {
         listener: UnixListener,
         path: PathBuf,
         identity: (u64, u64),
+        entry: Option<tuki_core::permissions::PermissionDescriptor>,
     },
     #[cfg(windows)]
     Pipe {
@@ -231,18 +232,45 @@ impl Drop for Listener {
     fn drop(&mut self) {
         // libuv removes a pipe's socket file when the server closes, so the path can be
         // listened on again.
-        if let Self::Unix { path, identity, .. } = self {
-            remove_socket_file(path, *identity);
+        if let Self::Unix {
+            path,
+            identity,
+            entry,
+            ..
+        } = self
+        {
+            remove_socket_file(path, *identity, entry.as_ref());
         }
     }
 }
 
 #[cfg(unix)]
-fn remove_socket_file(path: &std::path::Path, identity: (u64, u64)) {
+fn same_socket_entry(
+    path: &std::path::Path,
+    entry: &tuki_core::permissions::PermissionDescriptor,
+) -> bool {
+    use tuki_core::permissions::{PathAccess, PermissionDescriptor, PermissionKind};
+    path.to_str().is_some_and(|path| {
+        PermissionDescriptor::new_path(PermissionKind::Write, path, PathAccess::Entry)
+            .is_ok_and(|current| &current == entry)
+    })
+}
+
+#[cfg(unix)]
+fn remove_socket_file(
+    path: &std::path::Path,
+    identity: (u64, u64),
+    entry: Option<&tuki_core::permissions::PermissionDescriptor>,
+) {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let _gate = tuki_core::permissions::PATH_GATE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // A socket may have another hard link. Its inode alone does not prove
+    // that the cleanup path still names the originally authorized entry.
+    if entry.is_some_and(|entry| !same_socket_entry(path, entry)) {
+        return;
+    }
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| {
         metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == identity
     }) {
@@ -253,7 +281,13 @@ fn remove_socket_file(path: &std::path::Path, identity: (u64, u64)) {
 /// Bind a Unix domain socket server at `path`. `readable` and `writable` grant those
 /// permissions to all users, like Node's `readableAll` and `writableAll`.
 #[cfg(unix)]
-pub fn bind_path(path: &str, backlog: u32, readable: bool, writable: bool) -> io::Result<Listener> {
+pub fn bind_path(
+    path: &str,
+    backlog: u32,
+    readable: bool,
+    writable: bool,
+    entry: Option<tuki_core::permissions::PermissionDescriptor>,
+) -> io::Result<Listener> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
@@ -284,6 +318,7 @@ pub fn bind_path(path: &str, backlog: u32, readable: bool, writable: bool) -> io
             listener,
             path,
             identity,
+            entry,
         }),
         Err(error) => {
             // The bind created the file. Remove it so a failed listen leaves nothing behind.
@@ -416,6 +451,73 @@ pub async fn connect_path(path: &str) -> io::Result<Connected> {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::{
+            fs::{MetadataExt, symlink},
+            net::UnixListener,
+        },
+    };
+    use tuki_core::permissions::{PathAccess, PermissionDescriptor, PermissionKind};
+
+    #[test]
+    fn socket_cleanup_cannot_unlink_a_different_entry_with_the_same_inode() {
+        // Keep the Unix socket pathname short on macOS.
+        let root = PathBuf::from("/tmp").join(format!("tuki-socket-entry-{}", std::process::id()));
+        fs::create_dir_all(root.join("allowed")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        symlink("allowed", root.join("alias")).unwrap();
+        let path = root.join("alias/socket");
+        let listener = match UnixListener::bind(&path) {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                // Some test sandboxes forbid socket creation. Exercise the
+                // entry identity check with a hard-linked regular file there.
+                fs::write(&path, "fixture").unwrap();
+                None
+            }
+            Err(error) => panic!("{error}"),
+        };
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let identity = (metadata.dev(), metadata.ino());
+        let entry = PermissionDescriptor::new_path(
+            PermissionKind::Write,
+            path.to_str().unwrap(),
+            PathAccess::Entry,
+        )
+        .unwrap();
+
+        // Some filesystems disallow hard links to sockets. Test the entry
+        // check even on those filesystems, with a different inode if needed.
+        if fs::hard_link(&path, root.join("outside/socket")).is_err() {
+            fs::write(root.join("outside/socket"), "fixture").unwrap();
+        }
+        fs::remove_file(root.join("alias")).unwrap();
+        symlink("outside", root.join("alias")).unwrap();
+        assert!(!same_socket_entry(&path, &entry));
+        remove_socket_file(&path, identity, Some(&entry));
+        assert!(fs::symlink_metadata(root.join("outside/socket")).is_ok());
+
+        fs::remove_file(root.join("alias")).unwrap();
+        symlink("allowed", root.join("alias")).unwrap();
+        assert!(same_socket_entry(&path, &entry));
+        if listener.is_some() {
+            remove_socket_file(&path, identity, Some(&entry));
+            assert!(fs::symlink_metadata(root.join("allowed/socket")).is_err());
         }
     }
 }

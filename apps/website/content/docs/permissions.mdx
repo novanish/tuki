@@ -103,9 +103,22 @@ directory for rules in that file. Both support a leading `~/` for the home direc
 tuki --allow-read=./data --allow-write=./output --deny-read=./data/private main.mjs
 ```
 
-Symlink targets are resolved when checking path permissions. Denials also match the
-original lexical path. Queued filesystem operations recheck authorization before
-access; this does not protect against changes by external processes.
+Operations that follow a symlink, such as reading a file or calling `stat`, check
+the resolved target. Operations on the directory entry itself, including `lstat`,
+`readlink`, `unlink`, `rm`, `rename`, and link-specific metadata changes, check
+the entry instead. Intermediate symlinks are resolved in both cases.
+
+For example, a write grant for `./output` lets you remove a symlink inside
+`./output` even if its target is outside that directory. It does not let you
+remove a symlink outside `./output` that points into it. Renaming an entry
+requires read and write access to the source and write access to the destination.
+Creating a hard link checks read and write access to the source and write access
+to the destination. On platforms where hard-link creation follows the source
+symlink, the target must also be authorized.
+
+Denials also match the original lexical path and the resolved directory entry.
+Queued filesystem operations repeat the same checks before access. This does
+not protect against changes by external processes.
 
 Opening a file for both reading and writing requires both permissions. Copying a
 file requires read access to its source and write access to its destination.

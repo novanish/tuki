@@ -241,3 +241,236 @@ async fn udp_send_accepts_scoped_hostname_and_port() {
     assert_eq!(receiver.recv_from(&mut data).unwrap().0, 2);
     assert_eq!(&data[..2], b"ok");
 }
+
+#[cfg(all(feature = "standard", unix))]
+#[tokio::test]
+async fn filesystem_entry_operations_authorize_the_link_not_its_target() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let fixture = support::Fixture::new();
+    fixture.write("allowed/file", "allowed");
+    fixture.write("outside/file", "outside");
+    fixture.write("allowed/source", "source");
+    fixture.write("outside/dir/keep", "keep");
+    symlink("../allowed/file", fixture.path("outside/link")).unwrap();
+    symlink("../outside/file", fixture.path("allowed/link")).unwrap();
+    symlink("../outside/file", fixture.path("allowed/move")).unwrap();
+    symlink("../outside/file", fixture.path("allowed/remove")).unwrap();
+    symlink("missing", fixture.path("allowed/dangling")).unwrap();
+    symlink("outside", fixture.path("alias")).unwrap();
+    symlink("allowed", fixture.path("allowed-alias")).unwrap();
+    symlink("../outside/dir", fixture.path("allowed/dir-link")).unwrap();
+    symlink("../allowed", fixture.path("outside/dir-link")).unwrap();
+
+    let mut policy = PermissionsContainer::builder();
+    for kind in [PermissionKind::Read, PermissionKind::Write] {
+        policy = policy.allow(
+            PermissionDescriptor::new(kind, fixture.path("allowed").to_str().unwrap()).unwrap(),
+        );
+    }
+    let mut runtime = builder().permissions(policy.build()).build().unwrap();
+    fixture.run_entry(&mut runtime, "entry.mjs", r#"
+        import * as fs from 'node:fs';
+        import * as fsp from 'node:fs/promises';
+        import process from 'node:process';
+        import { fileURLToPath } from 'node:url';
+
+        const path = name => fileURLToPath(new URL(name, import.meta.url));
+        const outside = path('outside/link');
+        const inside = path('allowed/link');
+        function denied(operation, message) {
+            try { operation(); } catch (error) {
+                if (error.code === 'ERR_ACCESS_DENIED') return;
+                throw error;
+            }
+            throw Error('Unexpected permission: ' + message);
+        }
+        async function deniedAsync(operation, message) {
+            try { await operation(); } catch (error) {
+                if (error.code === 'ERR_ACCESS_DENIED') return;
+                throw error;
+            }
+            throw Error('Unexpected permission: ' + message);
+        }
+        equal(fs.readFileSync(outside, 'utf8'), 'allowed');
+        denied(() => fs.readFileSync(inside), 'follow inside link');
+        denied(() => fs.statSync(inside), 'stat inside link');
+        denied(() => fs.chmodSync(inside, 0o600), 'chmod inside link');
+        denied(() => fs.utimesSync(inside, 1, 1), 'utimes inside link');
+
+        assert(fs.lstatSync(inside).isSymbolicLink());
+        equal(fs.readlinkSync(inside), '../outside/file');
+        assert((await fsp.lstat(inside)).isSymbolicLink());
+        equal(await fsp.readlink(inside), '../outside/file');
+        fs.lutimesSync(inside, 1, 2);
+        await fsp.lutimes(inside, 3, 4);
+        if (process.platform === 'darwin') {
+            denied(() => fs.lchmodSync(outside, 0o700), 'lchmod outside link');
+            fs.lchmodSync(inside, 0o700);
+        }
+        fs.lchownSync(inside, -1, -1);
+        await fsp.lchown(inside, -1, -1);
+        assert(fs.lstatSync(path('allowed/dangling')).isSymbolicLink());
+        equal(fs.readlinkSync(path('allowed/dangling')), 'missing');
+        fs.unlinkSync(path('allowed/dangling'));
+
+        for (const [name, operation] of [
+            ['lstat', () => fs.lstatSync(outside)],
+            ['readlink', () => fs.readlinkSync(outside)],
+            ['unlink', () => fs.unlinkSync(outside)],
+            ['rm', () => fs.rmSync(outside, { force: true, recursive: true })],
+            ['rename source', () => fs.renameSync(outside, path('allowed/moved'))],
+            ['rename destination', () => fs.renameSync(path('allowed/source'), outside)],
+            ['link source', () => fs.linkSync(outside, path('allowed/hard-outside'))],
+            ['link destination', () => fs.linkSync(path('allowed/source'), outside)],
+            ['symlink destination', () => fs.symlinkSync('file', outside)],
+            ['lutimes', () => fs.lutimesSync(outside, 1, 2)],
+            ['lchown', () => fs.lchownSync(outside, -1, -1)],
+            ['intermediate symlink', () => fs.unlinkSync(path('alias/link'))],
+            ['trailing slash', () => fs.lstatSync(path('allowed/dir-link') + '/')],
+            ['trailing dot', () => fs.lstatSync(path('allowed/dir-link') + '/.')],
+            ['outside directory link', () => fs.rmSync(path('outside/dir-link'), { recursive: true })],
+            ['mkdtemp through directory symlink', () => fs.mkdtempSync(path('allowed/dir-link') + '/')],
+            ['outside exclusive copy', () => fs.copyFileSync(path('allowed/source'), outside, fs.constants.COPYFILE_EXCL)],
+            ['outside exclusive open', () => fs.openSync(outside, 'wx')],
+            ['outside nofollow open', () => fs.openSync(outside, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)],
+        ]) denied(operation, name);
+
+        await deniedAsync(() => fsp.unlink(outside), 'async unlink');
+        await deniedAsync(() => fsp.rename(path('allowed/source'), outside), 'async rename destination');
+        await deniedAsync(() => fsp.rename(outside, path('allowed/moved')), 'async rename source');
+        await deniedAsync(() => fsp.link(outside, path('allowed/hard-outside')), 'async hard link');
+        await deniedAsync(() => fsp.lstat(outside), 'async lstat');
+        await deniedAsync(() => fsp.readlink(outside), 'async readlink');
+        await deniedAsync(() => fsp.rm(outside), 'async rm');
+        await deniedAsync(() => fsp.lutimes(outside, 1, 2), 'async lutimes');
+        await new Promise((resolve, reject) => fs.unlink(outside, error => {
+            if (error?.code === 'ERR_ACCESS_DENIED') resolve();
+            else reject(Error('Expected callback denial'));
+        }));
+
+        const temp = fs.mkdtempSync(path('allowed-alias') + '/');
+        fs.rmdirSync(temp);
+        fs.linkSync(path('allowed/source'), path('allowed/hard-file'));
+        equal(fs.readFileSync(path('allowed/hard-file'), 'utf8'), 'source');
+        if (process.platform === 'linux') {
+            await fsp.link(inside, path('allowed/hard-link'));
+            assert(fs.lstatSync(path('allowed/hard-link')).isSymbolicLink());
+            equal(fs.readlinkSync(path('allowed/hard-link')), '../outside/file');
+            await fsp.unlink(path('allowed/hard-link'));
+        } else {
+            await deniedAsync(() => fsp.link(inside, path('allowed/hard-link')), 'hard link follows source');
+        }
+        await fsp.rename(path('allowed/move'), path('allowed/moved'));
+        assert(fs.lstatSync(path('allowed/moved')).isSymbolicLink());
+        fs.renameSync(path('allowed/source'), path('allowed/moved'));
+        equal(fs.readFileSync(path('allowed/moved'), 'utf8'), 'source');
+        await fsp.rm(path('allowed/remove'), { recursive: true });
+        fs.rmSync(path('allowed/dir-link'), { recursive: true });
+        fs.unlinkSync(path('allowed-alias/link'));
+        equal(fs.readFileSync(outside, 'utf8'), 'allowed');
+    "#).await.unwrap();
+
+    assert!(
+        fs::symlink_metadata(fixture.path("outside/link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(fixture.path("outside/dir-link"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path("outside/file")).unwrap(),
+        "outside"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.path("outside/dir/keep")).unwrap(),
+        "keep"
+    );
+    for name in [
+        "link",
+        "hard-link",
+        "remove",
+        "dir-link",
+        "dangling",
+        "move",
+    ] {
+        assert!(
+            fs::symlink_metadata(fixture.path(&format!("allowed/{name}"))).is_err(),
+            "{name}"
+        );
+    }
+}
+
+#[cfg(all(feature = "standard", unix))]
+#[tokio::test]
+async fn explicit_entry_denials_survive_parent_aliases_and_block_recursive_removal() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let fixture = support::Fixture::new();
+    fixture.write("allowed/target", "target");
+    fs::create_dir(fixture.path("allowed/tree")).unwrap();
+    symlink("../target", fixture.path("allowed/tree/secret")).unwrap();
+    symlink("missing", fixture.path("allowed/tree/dangling")).unwrap();
+    symlink("allowed/tree", fixture.path("alias")).unwrap();
+
+    let policy = PermissionsContainer::builder()
+        .allow_all()
+        .deny(
+            PermissionDescriptor::new_denial(
+                PermissionKind::Write,
+                fixture.path("allowed/tree/secret").to_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .deny(
+            PermissionDescriptor::new_denial(
+                PermissionKind::Write,
+                fixture.path("allowed/tree/dangling").to_str().unwrap(),
+            )
+            .unwrap(),
+        )
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    fixture
+        .run_entry(
+            &mut runtime,
+            "entry.mjs",
+            r#"
+        import * as fs from 'node:fs';
+        import * as promises from 'node:fs/promises';
+        import { fileURLToPath } from 'node:url';
+        const path = name => fileURLToPath(new URL(name, import.meta.url));
+        for (const operation of [
+            () => fs.unlinkSync(path('alias/secret')),
+            () => fs.unlinkSync(path('alias/dangling')),
+            () => fs.renameSync(path('alias/secret'), path('allowed/moved')),
+            () => fs.linkSync(path('alias/secret'), path('allowed/hard-link')),
+            () => fs.rmSync(path('allowed/tree'), { recursive: true }),
+            () => fs.renameSync(path('allowed/tree'), path('allowed/moved')),
+        ]) {
+            let denied = false;
+            try { operation(); } catch (error) { denied = error.code === 'ERR_ACCESS_DENIED'; }
+            assert(denied);
+        }
+        await promises.unlink(path('alias/secret')).then(
+            () => { throw Error('Unexpected permission'); },
+            error => equal(error.code, 'ERR_ACCESS_DENIED'),
+        );
+    "#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        fs::symlink_metadata(fixture.path("allowed/tree/secret"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(fixture.path("allowed/tree/dangling"))
+            .unwrap()
+            .is_symlink()
+    );
+}
