@@ -39,6 +39,19 @@ Prefer `run()` for request boundaries. `exit(callback, ...args)` calls the callb
 an explicit `undefined` store, including when the constructor specifies `defaultValue`.
 The constructor also accepts `name`.
 
+`withScope(store)` sets the store and returns a scope object. Call `dispose()` on it or
+declare it with `using` to restore the previous store when leaving the block, including
+when an exception is thrown. Repeated disposal has no effect.
+
+```js
+const storage = new AsyncLocalStorage({ defaultValue: 'outside' });
+{
+    using scope = storage.withScope('inside');
+    console.log(storage.getStore()); // inside
+}
+console.log(storage.getStore()); // outside
+```
+
 `disable()` removes the store from the current shared context. As in Node 24, captures
 of that same context observe the removal. Older captured contexts retain their stores.
 It does not cancel pending work.
