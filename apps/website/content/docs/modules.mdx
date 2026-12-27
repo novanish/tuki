@@ -9,6 +9,10 @@ pipeline. LibJS owns ESM linking, evaluation, evaluation status, and promise job
 keeps one module record per canonical identity and its custom event loop drives host
 operations and top-level await.
 
+Local module loading, including `require()` and dynamic `import()`, does not require
+filesystem read permission. Loading a native addon still requires its separate permission.
+See [permissions](/docs/permissions#filesystem).
+
 ## Supported file formats
 
 Tuki runs JavaScript and TypeScript directly from the CLI. For example, place a

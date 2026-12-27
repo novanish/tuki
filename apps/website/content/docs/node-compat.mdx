@@ -60,6 +60,9 @@ pnpm test:npm
 See [the milestone measurements](/docs/benchmarks/node-compat) for size, startup, and
 scheduling costs.
 
+When the permission model is enabled, `process.permission` exposes Node-style `has()` and
+`drop()` methods. See [Node.js permission compatibility](/docs/permissions#nodejs-compatibility).
+
 The process object inherits EventEmitter methods. Standard streams require the Node Streams
 descriptor. Supported signals, warnings and lifecycle events are described below.
 The credential setters

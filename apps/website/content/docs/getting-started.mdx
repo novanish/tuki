@@ -55,6 +55,7 @@ tuki --sloppy-imports application.ts
 tuki --tsconfig-path=tsconfig.app.json application.tsx
 tuki --config tuki.dev.json application.mjs
 tuki --no-config application.mjs
+tuki --allow-read=./data --no-prompt application.mjs
 tuki run build
 tuki compile application.ts
 tuki --help
@@ -82,7 +83,8 @@ that JSX options come from. See [JSX and TSX](/docs/modules#jsx-and-tsx). Tuki d
 runtime flag.
 
 Options that a project always needs can be set in a `tuki.json` or `tuki.jsonc` file instead.
-See [configuration](/docs/configuration). `tuki compile` builds a standalone executable from a
+See [configuration](/docs/configuration). To restrict runtime capabilities, use the
+[permission model](/docs/permissions). `tuki compile` builds a standalone executable from a
 script. See [standalone executables](/docs/compile).
 
 `process.versions.tuki` identifies Tuki, and `process.versions.libjs` identifies the
