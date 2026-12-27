@@ -210,20 +210,35 @@ interface MeasureOptions {
     detail?: unknown;
 }
 
+let checkPerformanceReceiver: (value: unknown) => void;
+
 export class Performance extends EventTarget {
+    #brand = true;
+
+    static {
+        checkPerformanceReceiver = (value) => {
+            if (typeof value !== 'object' || value === null || !(#brand in value)) {
+                throw new TypeError('Illegal invocation');
+            }
+        };
+    }
+
     constructor(token?: unknown) {
         if (token !== internal) throw new TypeError('Illegal constructor');
         super();
     }
 
     now(): number {
+        checkPerformanceReceiver(this);
         return performanceNow();
     }
     get timeOrigin(): number {
+        checkPerformanceReceiver(this);
         return origin;
     }
 
     mark(name: unknown, options?: MarkOptions): PerformanceMark {
+        checkPerformanceReceiver(this);
         requiredArguments(arguments.length, 1, 'Performance.mark');
         const entry = new PerformanceMark(name, options);
         publish(entry);
@@ -235,6 +250,7 @@ export class Performance extends EventTarget {
         startOrOptions?: string | MeasureOptions,
         endMark?: string,
     ): PerformanceMeasure {
+        checkPerformanceReceiver(this);
         requiredArguments(arguments.length, 1, 'Performance.measure');
         const convert = measureOptionsConverter();
         const text = string(name);
@@ -281,13 +297,18 @@ export class Performance extends EventTarget {
     }
 
     getEntries(): PerformanceEntry[] {
+        checkPerformanceReceiver(this);
         return sorted(ArrayPrototypeSlice(timeline));
     }
     getEntriesByType(type: unknown): PerformanceEntry[] {
+        checkPerformanceReceiver(this);
+        requiredArguments(arguments.length, 1, 'Performance.getEntriesByType');
         const text = string(type);
         return sorted(ArrayPrototypeFilter(timeline, (entry) => entry.entryType === text));
     }
     getEntriesByName(name: unknown, type?: unknown): PerformanceEntry[] {
+        checkPerformanceReceiver(this);
+        requiredArguments(arguments.length, 1, 'Performance.getEntriesByName');
         const text = string(name);
         const kind = type === undefined ? undefined : string(type);
         return sorted(
@@ -298,6 +319,7 @@ export class Performance extends EventTarget {
         );
     }
     clearMarks(name?: unknown): void {
+        checkPerformanceReceiver(this);
         const text = name === undefined ? undefined : string(name);
         timeline = ArrayPrototypeFilter(
             timeline,
@@ -305,6 +327,7 @@ export class Performance extends EventTarget {
         );
     }
     clearMeasures(name?: unknown): void {
+        checkPerformanceReceiver(this);
         const text = name === undefined ? undefined : string(name);
         timeline = ArrayPrototypeFilter(
             timeline,
@@ -312,6 +335,7 @@ export class Performance extends EventTarget {
         );
     }
     toJSON() {
+        checkPerformanceReceiver(this);
         return { timeOrigin: origin };
     }
 }
@@ -340,14 +364,18 @@ export class PerformanceObserverEntryList {
         return ArrayPrototypeSlice(this.#entries);
     }
     getEntriesByType(type: unknown) {
+        const entries = this.#entries;
+        requiredArguments(arguments.length, 1, 'PerformanceObserverEntryList.getEntriesByType');
         const text = string(type);
-        return ArrayPrototypeFilter(this.#entries, (entry) => entry.entryType === text);
+        return ArrayPrototypeFilter(entries, (entry) => entry.entryType === text);
     }
     getEntriesByName(name: unknown, type?: unknown) {
+        const entries = this.#entries;
+        requiredArguments(arguments.length, 1, 'PerformanceObserverEntryList.getEntriesByName');
         const text = string(name);
         const kind = type === undefined ? undefined : string(type);
         return ArrayPrototypeFilter(
-            this.#entries,
+            entries,
             (entry) => entry.name === text && (kind === undefined || entry.entryType === kind),
         );
     }
