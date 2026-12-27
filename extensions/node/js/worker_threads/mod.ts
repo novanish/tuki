@@ -13,6 +13,7 @@ import {
     workerClose,
     workerTerminate,
     workerHeapStatistics,
+    workerIsUntransferable,
 } from 'tuki:workers/ops';
 import { heapStatistics } from 'tuki:node/heap-statistics';
 import {
@@ -24,7 +25,12 @@ import {
     receiveMessage,
     transferables,
 } from 'tuki:workers/interfaces';
-import { workerMarkUncloneable, workerSpawn, queueNextTick } from 'tuki:node/ops';
+import {
+    workerMarkUncloneable,
+    workerMarkUntransferable,
+    workerSpawn,
+    queueNextTick,
+} from 'tuki:node/ops';
 const {
     Error,
     TypeError,
@@ -314,11 +320,14 @@ export function markAsUncloneable(object: unknown): void {
 
     workerMarkUncloneable(object);
 }
-export function markAsUntransferable(_object: unknown): void {
-    throw unsupported('markAsUntransferable');
+export function markAsUntransferable(object: unknown): void {
+    if ((typeof object !== 'object' && typeof object !== 'function') || object === null) return;
+    workerMarkUntransferable(object);
 }
-export function isMarkedAsUntransferable(_object: unknown): boolean {
-    return false;
+export function isMarkedAsUntransferable(object: unknown): boolean {
+    if ((typeof object !== 'object' && typeof object !== 'function') || object === null)
+        return false;
+    return workerIsUntransferable(object);
 }
 export function moveMessagePortToContext(_port: MessagePort, _context: unknown): MessagePort {
     throw unsupported('moveMessagePortToContext');

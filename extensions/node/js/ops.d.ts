@@ -1,6 +1,7 @@
 declare module 'tuki:node/ops' {
     /** Whether `node:util` colors inspected values by default. */
     export function workerMarkUncloneable(object: object): void;
+    export function workerMarkUntransferable(object: object): void;
     export function workerSpawn(
         entry: string,
         eval: boolean,

@@ -12,6 +12,11 @@ pub fn worker_mark_uncloneable(object: Object<'_>) -> Result<()> {
 }
 
 #[op]
+pub fn worker_mark_untransferable(object: Object<'_>) -> Result<()> {
+    structured_data::mark_untransferable(object)
+}
+
+#[op]
 #[allow(clippy::too_many_arguments)] // Mirrors the Worker constructor options.
 pub fn worker_spawn<'js>(
     ctx: Ctx<'js>,

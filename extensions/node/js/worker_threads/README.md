@@ -4,7 +4,7 @@ Each worker runs a separate Tuki runtime on an OS thread. Worker messaging uses 
 
 Workers support message channels, broadcast channels, cyclic structured clone values and typed arrays. They can share fixed-length `SharedArrayBuffer` memory, compiled WebAssembly modules and shared WebAssembly memory. The lock manager is shared by runtimes in the same worker family.
 
-`postMessage()` supports transfer lists containing message ports and `ArrayBuffer` objects. Use the `transferList` constructor option to transfer objects in `workerData`. Transferring a port moves its channel endpoint. Transferring a buffer copies its contents and detaches the original.
+`postMessage()` supports transfer lists containing message ports and `ArrayBuffer` objects. Use the `transferList` constructor option to transfer objects in `workerData`. Transferring a port moves its channel endpoint. Transferring a buffer copies its contents and detaches the original. `markAsUntransferable()` prevents objects from being transferred through worker messaging or `structuredClone()` without preventing ordinary cloning. `isMarkedAsUntransferable()` reports the mark.
 
 Growable shared buffers cannot be sent between runtimes. Worker `stdin`, `SHARE_ENV` and enforced resource limits are unsupported. `getHeapStatistics()` is available, but other worker profiling APIs are unsupported. Worker eval uses ES modules rather than Node's CommonJS wrapper.
 

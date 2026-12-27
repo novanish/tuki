@@ -207,6 +207,9 @@ pub fn serialize_with_transfer<'js>(
         ctx.ensure_same_vm(transferable.ctx())?;
 
         let raw = transferable.raw();
+        if raw.is_object() && is_untransferable(ctx, raw.as_object())? {
+            return Err(serializer.data_clone_error("Cannot transfer object of unsupported type."));
+        }
 
         let buffer = raw
             .is_object()
@@ -683,24 +686,37 @@ fn serializable_deserializer<'js>(
     })
 }
 
-struct UncloneableObjects(crate::values::Persistent);
+struct MarkedObjects<const UNTRANSFERABLE: bool>(crate::values::Persistent);
 
 /// Mark an extension's platform object as ineligible for structured cloning.
 /// The registry holds weak keys and belongs to the object's runtime. Changing the
 /// object's prototype or @@toStringTag cannot remove this internal brand.
 pub fn mark_uncloneable(object: crate::values::Object<'_>) -> Result<()> {
+    mark_object::<false>(object)
+}
+
+/// Mark an object as ineligible for transfers without preventing ordinary cloning.
+pub fn mark_untransferable(object: crate::values::Object<'_>) -> Result<()> {
+    mark_object::<true>(object)
+}
+
+pub fn is_marked_untransferable(object: crate::values::Object<'_>) -> Result<bool> {
+    is_untransferable(object.ctx(), object.raw())
+}
+
+fn mark_object<const UNTRANSFERABLE: bool>(object: crate::values::Object<'_>) -> Result<()> {
     let ctx = object.ctx();
     let registry = crate::state::with_state(ctx, |state| {
-        if !state.contains::<UncloneableObjects>()? {
+        if !state.contains::<MarkedObjects<UNTRANSFERABLE>>()? {
             let map = api::WeakMap::create(ctx.vm(), ctx.realm()?);
             let map = crate::values::Object::from_raw(ctx, map.upcast());
 
-            state.insert(UncloneableObjects(crate::values::Persistent::save(
-                map.as_value(),
-            )))?;
+            state.insert(MarkedObjects::<UNTRANSFERABLE>(
+                crate::values::Persistent::save(map.as_value()),
+            ))?;
         }
 
-        Ok(state.get::<UncloneableObjects>()?.0.clone())
+        Ok(state.get::<MarkedObjects<UNTRANSFERABLE>>()?.0.clone())
     })?;
     let map = registry
         .restore::<crate::values::Object<'_>>(ctx)?
@@ -714,13 +730,21 @@ pub fn mark_uncloneable(object: crate::values::Object<'_>) -> Result<()> {
 }
 
 fn is_uncloneable(ctx: Ctx<'_>, object: Gc<Object>) -> Result<bool> {
+    is_marked::<false>(ctx, object)
+}
+
+fn is_untransferable(ctx: Ctx<'_>, object: Gc<Object>) -> Result<bool> {
+    is_marked::<true>(ctx, object)
+}
+
+fn is_marked<const UNTRANSFERABLE: bool>(ctx: Ctx<'_>, object: Gc<Object>) -> Result<bool> {
     crate::state::with_state(ctx, |state| {
-        if !state.contains::<UncloneableObjects>()? {
+        if !state.contains::<MarkedObjects<UNTRANSFERABLE>>()? {
             return Ok(false);
         }
 
         let registry = state
-            .get::<UncloneableObjects>()?
+            .get::<MarkedObjects<UNTRANSFERABLE>>()?
             .0
             .restore::<crate::values::Object<'_>>(ctx)?;
         let map = registry
