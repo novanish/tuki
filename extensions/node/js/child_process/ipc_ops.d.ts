@@ -1,5 +1,5 @@
 declare module 'tuki:node-stream/ops' {
-    export function ipcListen(): [unknown, string, string];
+    export function ipcListen(file: string): [unknown, string, string];
     export function ipcChild(): unknown | undefined;
     export function ipcRead(handle: unknown): Promise<Uint8Array | undefined>;
     export function ipcSend(handle: unknown, message: Uint8Array): Promise<void>;

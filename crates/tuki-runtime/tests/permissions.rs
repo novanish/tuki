@@ -470,3 +470,379 @@ async fn fetch_redirect_does_not_expand_outbound_grant() {
         .unwrap();
     host.await.unwrap();
 }
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn sqlite_guards_open_and_reopen_even_for_memory_databases() {
+    let fixture = support::Fixture::new();
+    for kind in [PermissionKind::Read, PermissionKind::Write] {
+        let policy = PermissionsContainer::builder()
+            .allow_all()
+            .deny(PermissionDescriptor::category(kind))
+            .build();
+        let mut runtime = builder().permissions(policy).build().unwrap();
+        fixture
+            .run_entry(
+                &mut runtime,
+                "sqlite-open.mjs",
+                r#"
+            import strict from 'node:assert/strict';
+            import { DatabaseSync } from 'node:sqlite';
+            strict.throws(() => new DatabaseSync(':memory:'), { code: 'ERR_ACCESS_DENIED' });
+            const db = new DatabaseSync(':memory:', { open: false });
+            equal(db.isOpen, false);
+            strict.throws(() => db.open(), { code: 'ERR_ACCESS_DENIED' });
+            equal(db.isOpen, false);
+        "#,
+            )
+            .await
+            .unwrap();
+    }
+    let policy = PermissionsContainer::builder()
+        .allow(
+            PermissionDescriptor::new(PermissionKind::Read, fixture.path("").to_str().unwrap())
+                .unwrap(),
+        )
+        .allow(
+            PermissionDescriptor::new(PermissionKind::Write, fixture.path("").to_str().unwrap())
+                .unwrap(),
+        )
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    fixture
+        .run_entry(
+            &mut runtime,
+            "sqlite-scoped.mjs",
+            r#"
+        import strict from 'node:assert/strict';
+        import { DatabaseSync } from 'node:sqlite';
+        import { fileURLToPath } from 'node:url';
+        strict.throws(
+            () => new DatabaseSync(fileURLToPath(new URL('./database.db', import.meta.url))),
+            { code: 'ERR_ACCESS_DENIED' },
+        );
+    "#,
+        )
+        .await
+        .unwrap();
+    assert!(!fixture.path("database.db").exists());
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn sqlite_rechecks_connection_statements_and_iterators() {
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::category(PermissionKind::Read))
+        .allow(PermissionDescriptor::category(PermissionKind::Write))
+        .deny(PermissionDescriptor::category(PermissionKind::Ffi))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new().run_entry(&mut runtime, "sqlite-revoke.mjs", r#"
+        import strict from 'node:assert/strict';
+        import { DatabaseSync } from 'node:sqlite';
+        import Tuki from 'tuki:runtime';
+        strict.throws(() => new DatabaseSync(':memory:', { allowExtension: true }), { code: 'ERR_ACCESS_DENIED' });
+        const db = new DatabaseSync(':memory:');
+        db.exec('CREATE TABLE entries (value); INSERT INTO entries VALUES (1), (2)');
+        const statement = db.prepare('SELECT value FROM entries');
+        equal(statement.get().value, 1);
+        const iterator = statement.iterate();
+        equal(iterator.next().value.value, 1);
+        const unused = db.prepare('SELECT 1');
+        Tuki.permissions.revokeSync({ name: 'read' });
+        for (const call of [
+            () => db.exec('SELECT 1'),
+            () => db.prepare('SELECT 1'),
+            () => unused.get(),
+            () => iterator.next(),
+        ]) strict.throws(call, { code: 'ERR_ACCESS_DENIED' });
+        // Cleanup is not a new grant.
+        iterator.return();
+        statement.close();
+        unused.close();
+        db.close();
+        strict.throws(() => db.open(), { code: 'ERR_ACCESS_DENIED' });
+    "#).await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn ffi_rechecks_unresolved_library_handles_and_keeps_cleanup_available() {
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::category(PermissionKind::Ffi))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    let path = if cfg!(windows) {
+        "'msvcrt.dll'"
+    } else {
+        "null"
+    };
+    let script = r#"
+        import strict from 'node:assert/strict';
+        import { DynamicLibrary, getRawPointer } from 'node:ffi';
+        import Tuki from 'tuki:runtime';
+        const lib = new DynamicLibrary(__PATH__);
+        const abs = lib.getFunction('abs', { arguments: ['i32'], return: 'i32' });
+        equal(abs(-42), 42);
+        Tuki.permissions.revokeSync({ name: 'ffi' });
+        for (const call of [
+            () => new DynamicLibrary(__PATH__),
+            () => lib.getSymbol('strlen'),
+            () => lib.getFunction('labs', { arguments: ['i32'], return: 'i32' }),
+            () => abs(-42),
+            () => getRawPointer(new Uint8Array(1)),
+        ]) strict.throws(call, { code: 'ERR_ACCESS_DENIED' });
+        lib.close();
+    "#
+    .replace("__PATH__", path);
+    support::Fixture::new()
+        .run_entry(&mut runtime, "ffi-revoke.mjs", &script)
+        .await
+        .unwrap();
+}
+
+#[cfg(all(feature = "standard", target_os = "linux", target_env = "gnu"))]
+#[tokio::test]
+async fn scoped_ffi_library_can_be_used_without_category_wide_access() {
+    // The executable already links glibc. Use its actual absolute path instead
+    // of assuming a distro-specific library directory.
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let library = maps
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .find(|path| path.starts_with('/') && path.ends_with("/libc.so.6"))
+        .expect("glibc mapped in current process");
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::new(PermissionKind::Ffi, library).unwrap())
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    let script = r#"
+        import strict from 'node:assert/strict';
+        import { DynamicLibrary, getRawPointer } from 'node:ffi';
+        import Tuki from 'tuki:runtime';
+        const path = __PATH__;
+        const lib = new DynamicLibrary(path);
+        const abs = lib.getFunction('abs', { arguments: ['i32'], return: 'i32' });
+        equal(abs(-9), 9);
+        strict.throws(() => new DynamicLibrary(null), { code: 'ERR_ACCESS_DENIED' });
+        strict.throws(() => getRawPointer(new Uint8Array(1)), { code: 'ERR_ACCESS_DENIED' });
+        Tuki.permissions.revokeSync({ name: 'ffi', path });
+        strict.throws(() => abs(-9), { code: 'ERR_ACCESS_DENIED' });
+        lib.close();
+    "#
+    .replace("__PATH__", &format!("{library:?}"));
+    support::Fixture::new()
+        .run_entry(&mut runtime, "ffi-scoped.mjs", &script)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn wasi_checks_host_signals_and_new_path_access_after_revocation() {
+    let fixture = support::Fixture::new();
+    fixture.write("existing.txt", "data");
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::category(PermissionKind::Read))
+        .allow(PermissionDescriptor::category(PermissionKind::Write))
+        .deny(PermissionDescriptor::new(PermissionKind::Sys, "kill").unwrap())
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    fixture
+        .run_entry(
+            &mut runtime,
+            "wasi-permissions.mjs",
+            r#"
+        import strict from 'node:assert/strict';
+        import { WASI } from 'node:wasi';
+        import { fileURLToPath } from 'node:url';
+        import Tuki from 'tuki:runtime';
+        const dir = fileURLToPath(new URL('.', import.meta.url));
+        const wasi = new WASI({ version: 'preview1', preopens: { '/data': dir } });
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        wasi.initialize({ exports: { memory } });
+        const ops = wasi.wasiImport;
+        new Uint8Array(memory.buffer).set(new TextEncoder().encode('existing.txt'), 0);
+        // Open a file with FD_READ, close it, then revoke read access.
+        equal(ops.path_open(3, 0, 0, 12, 0, 2n, 0n, 0, 64), 0);
+        const fd = new DataView(memory.buffer).getUint32(64, true);
+        equal(ops.fd_close(fd), 0);
+        // Signal zero is deliberately harmless even if a regression bypasses the check.
+        strict.throws(() => ops.proc_raise(0), { code: 'ERR_ACCESS_DENIED' });
+        Tuki.permissions.revokeSync({ name: 'read' });
+        equal(ops.path_open(3, 0, 0, 12, 0, 2n, 0n, 0, 64), 76);
+        equal(ops.path_filestat_get(3, 0, 0, 12, 128), 76);
+        equal(ops.fd_readdir(3, 256, 128, 0n, 64), 76);
+        new Uint8Array(memory.buffer).set(new TextEncoder().encode('created'), 0);
+        equal(ops.path_create_directory(3, 0, 7), 76);
+        equal(ops.fd_close(3), 0);
+        strict.throws(() => new WASI({ version: 'preview1', preopens: { '/data': dir } }),
+            { code: 'ERR_ACCESS_DENIED' });
+    "#,
+        )
+        .await
+        .unwrap();
+    assert!(!fixture.path("created").exists());
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn wasi_does_not_widen_read_only_descriptor_rights() {
+    let fixture = support::Fixture::new();
+    let path = fixture.write("read-only.txt", "data");
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::new(PermissionKind::Read, path.to_str().unwrap()).unwrap())
+        .deny(PermissionDescriptor::category(PermissionKind::Write))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    fixture
+        .run_entry(
+            &mut runtime,
+            "wasi-descriptors.mjs",
+            r#"
+        import { WASI } from 'node:wasi';
+        import { openSync, closeSync } from 'node:fs';
+        const fd = openSync(new URL('./read-only.txt', import.meta.url), 'r');
+        const wasi = new WASI({ version: 'preview1', stdin: fd });
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        wasi.initialize({ exports: { memory } });
+        const ops = wasi.wasiImport;
+        equal(ops.fd_fdstat_get(0, 0), 0);
+        const rights = new DataView(memory.buffer).getBigUint64(8, true);
+        assert((rights & 2n) !== 0n);
+        equal(rights & (64n | (1n << 22n) | (1n << 23n)), 0n);
+        equal(ops.fd_filestat_set_times(0, 0n, 0n, 4), 76);
+        equal(ops.fd_filestat_set_size(0, 0n), 76);
+        equal(ops.fd_close(0), 0);
+        closeSync(fd);
+    "#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        before
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "data");
+}
+
+#[cfg(all(feature = "standard", unix))]
+#[tokio::test]
+async fn privileged_path_acquisition_rechecks_target_after_host_prompt() {
+    use std::{os::unix::fs::symlink, path::PathBuf};
+    use tuki_runtime::permissions::{PermissionDecision, PermissionPrompter, PermissionRequest};
+    struct Retarget {
+        link: PathBuf,
+        target: PathBuf,
+    }
+    impl PermissionPrompter for Retarget {
+        fn prompt(&self, _: &PermissionRequest) -> PermissionDecision {
+            std::fs::remove_file(&self.link).unwrap();
+            symlink(&self.target, &self.link).unwrap();
+            PermissionDecision::Allow
+        }
+    }
+    let fixture = support::Fixture::new();
+    let allowed = fixture.write("allowed", "placeholder");
+    let other = fixture.write("other", "placeholder");
+    let link = fixture.path("link.node");
+    for (kind, code) in [
+        (PermissionKind::Ffi, "new DynamicLibrary(path)"),
+        (
+            PermissionKind::Addons,
+            "process.dlopen({ exports: {} }, path)",
+        ),
+        (
+            PermissionKind::Run,
+            "(() => { const result = spawnSync(path); if (result.error) throw result.error; })()",
+        ),
+    ] {
+        if link.exists() {
+            std::fs::remove_file(&link).unwrap();
+        }
+        symlink(&allowed, &link).unwrap();
+        let policy = PermissionsContainer::builder()
+            .deny(PermissionDescriptor::new(kind, other.to_str().unwrap()).unwrap())
+            .prompter(Retarget {
+                link: link.clone(),
+                target: other.clone(),
+            })
+            .build();
+        let mut runtime = builder().permissions(policy).build().unwrap();
+        let script = format!(
+            r#"
+            import strict from 'node:assert/strict';
+            import {{ DynamicLibrary }} from 'node:ffi';
+            import {{ spawnSync }} from 'node:child_process';
+            import process from 'node:process';
+            const path = {:?};
+            strict.throws(() => {{ {code}; }}, {{ code: 'ERR_ACCESS_DENIED' }});
+        "#,
+            link.to_str().unwrap()
+        );
+        fixture
+            .run_entry(&mut runtime, "retarget.mjs", &script)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn denied_ipc_child_reports_run_denial() {
+    let policy = PermissionsContainer::builder().deny_all().build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new().run_entry(&mut runtime, "ipc-denied.mjs", r#"
+        import { spawn } from 'node:child_process';
+        const child = spawn('not-a-granted-command', [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+        await new Promise((resolve, reject) => {
+            child.once('spawn', () => reject(new Error('Unexpected child spawn')));
+            child.once('error', error => {
+                try { equal(error.code, 'ERR_ACCESS_DENIED'); resolve(); }
+                catch (error) { reject(error); }
+            });
+        });
+    "#).await.unwrap();
+}
+
+#[cfg(all(feature = "standard", unix))]
+#[tokio::test]
+async fn stdio_cannot_access_arbitrary_host_descriptors() {
+    use std::os::fd::AsRawFd;
+    let fixture = support::Fixture::new();
+    let path = fixture.write("host-secret.txt", "host data");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let fd = file.as_raw_fd();
+    assert!(fd > 2);
+    let policy = PermissionsContainer::builder().deny_all().build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    let script = format!(
+        r#"
+        import strict from 'node:assert/strict';
+        import process from 'node:process';
+        import {{ isatty }} from 'node:tty';
+        const fd = {fd};
+        // The standard stream constructors are reachable through their
+        // instances, even when their internal modules are not importable.
+        const Stdin = process.stdin.isTTY ? Object.getPrototypeOf(process.stdin.constructor) : process.stdin.constructor;
+        const Output = process.stdout.isTTY ? Object.getPrototypeOf(process.stdout.constructor) : process.stdout.constructor;
+        const input = new Stdin(fd);
+        strict.throws(() => input._read(64), {{ code: 'ERR_ACCESS_DENIED' }});
+        const output = new Output(fd);
+        output._write(new Uint8Array([0]), 'buffer', error => {{
+            equal(error.code, 'ERR_ACCESS_DENIED');
+        }});
+        equal(isatty(fd), false);
+    "#
+    );
+    fixture
+        .run_entry(&mut runtime, "stdio-permissions.mjs", &script)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "host data");
+}

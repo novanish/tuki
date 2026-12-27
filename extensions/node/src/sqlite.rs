@@ -158,6 +158,21 @@ impl Database {
         if self.allow_extension {
             check_category(ctx, PermissionKind::Ffi, "sqlite.loadExtension")?;
         }
+        let policy = tuki_core::permissions::current(ctx)?;
+        // A host prompt for one category may revoke another. Check all grants
+        // together before opening SQLite's unrestricted filesystem connection.
+        for kind in [PermissionKind::Read, PermissionKind::Write]
+            .into_iter()
+            .chain(self.allow_extension.then_some(PermissionKind::Ffi))
+        {
+            if !policy.allows_all(kind) {
+                return Err(Error::message(format!(
+                    "Requires {} access for SQLite",
+                    kind.as_str()
+                ))
+                .with_code("ERR_ACCESS_DENIED"));
+            }
+        }
         let path = cstring(&self.path)?;
         let flags = (if self.read_only {
             sql::SQLITE_OPEN_READONLY
@@ -178,7 +193,7 @@ impl Database {
         let connection = Rc::new(Connection {
             raw: Cell::new(raw),
             statements: RefCell::new(Vec::new()),
-            policy: tuki_core::permissions::current(ctx)?,
+            policy,
             allow_extension: self.allow_extension,
         });
         unsafe {
@@ -286,6 +301,10 @@ struct Statement {
 impl Statement {
     fn raw(&self) -> Result<*mut sql::sqlite3_stmt> {
         self.db.raw()?;
+        self.live_raw()
+    }
+    // Finalizing a statement must remain possible after access is revoked.
+    fn live_raw(&self) -> Result<*mut sql::sqlite3_stmt> {
         let raw = self.raw.get();
         if raw.is_null() {
             Err(invalid("statement has been finalized"))
@@ -744,7 +763,10 @@ fn sqlite_prepare<'js>(
 #[op]
 fn sqlite_statement_close(statement: NativeObject<'_, Rc<Statement>>) -> Result<()> {
     let statement = statement.borrow()?;
-    statement.available()?;
+    statement.live_raw()?;
+    if statement.iterating.get() {
+        return Err(invalid("statement is busy"));
+    }
     statement.finalize();
     Ok(())
 }

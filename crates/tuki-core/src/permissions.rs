@@ -83,6 +83,68 @@ pub fn check_resource(ctx: Ctx<'_>, kind: PermissionKind, resource: &str, api: &
         .map_err(|error| denied(ctx, error))
 }
 
+/// A checked path (or an unresolved loader/command name, which needs a whole
+/// category). Revalidate it immediately before acquisition, under PATH_GATE.
+pub struct PathAuthorization {
+    policy: PermissionsContainer,
+    descriptor: PermissionDescriptor,
+    path: Option<String>,
+}
+
+impl PathAuthorization {
+    pub fn new(ctx: Ctx<'_>, kind: PermissionKind, path: Option<&str>, api: &str) -> Result<Self> {
+        let policy = current(ctx)?;
+        let path = path.filter(|_| policy.is_enabled()).map(str::to_owned);
+        let descriptor = match &path {
+            Some(path) => PermissionDescriptor::new(kind, path)
+                .map_err(|e| Error::message(e.to_string()).with_code("ERR_ACCESS_DENIED"))?,
+            None => PermissionDescriptor::category(kind),
+        };
+        check(ctx, &descriptor, api)?;
+        Ok(Self {
+            policy,
+            descriptor,
+            path,
+        })
+    }
+
+    pub fn descriptor(&self) -> &PermissionDescriptor {
+        &self.descriptor
+    }
+
+    /// Never prompt while holding the path gate. If a prompt or a concurrent
+    /// Tuki filesystem operation changes the target or policy, fail closed.
+    /// Drop the guard immediately after acquisition, before callbacks or awaits.
+    pub fn lock(&self) -> std::io::Result<Option<std::sync::MutexGuard<'static, ()>>> {
+        if !self.policy.is_enabled() {
+            return Ok(None);
+        }
+        let gate = PATH_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = match &self.path {
+            Some(path) => PermissionDescriptor::new(self.descriptor.kind(), path).ok(),
+            None => Some(self.descriptor.clone()),
+        };
+        if current.as_ref() != Some(&self.descriptor)
+            || !self.policy.query(&self.descriptor).granted()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                PermissionDenied(self.descriptor.clone()),
+            ));
+        }
+        Ok(Some(gate))
+    }
+}
+
+/// Preserve permission error metadata when a queued acquisition fails its
+/// second check. Ordinary OS access errors retain their existing error mapping.
+pub fn path_denial(ctx: Ctx<'_>, error: &std::io::Error) -> Option<Error> {
+    error
+        .get_ref()?
+        .downcast_ref::<PermissionDenied>()
+        .map(|error| denied(ctx, PermissionDenied(error.0.clone())))
+}
+
 pub fn check_net(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
     check_net_kind(ctx, PermissionKind::Net, host, port, api)
 }

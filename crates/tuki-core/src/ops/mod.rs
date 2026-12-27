@@ -137,17 +137,42 @@ pub type NativeAddonLoader = for<'js> fn(
     crate::values::Value<'js>,
 ) -> Result<crate::values::Value<'js>>;
 
-struct NativeAddonSupport(NativeAddonLoader);
+/// A loader that revalidates the authorization under the path gate at the point
+/// of native library acquisition, then drops the gate before registration.
+pub type AuthorizedNativeAddonLoader = for<'js> fn(
+    Ctx<'js>,
+    &std::path::Path,
+    crate::values::Value<'js>,
+    &crate::permissions::PathAuthorization,
+) -> Result<crate::values::Value<'js>>;
 
-/// Register the loader for this runtime. Call during extension initialization.
+#[derive(Clone, Copy)]
+enum NativeAddonSupport {
+    Host(NativeAddonLoader),
+    Authorized(AuthorizedNativeAddonLoader),
+}
+
+/// Register a custom trusted host loader during extension initialization.
 pub fn register_native_addon_loader(ctx: Ctx<'_>, loader: NativeAddonLoader) -> Result<()> {
+    register_addon_support(ctx, NativeAddonSupport::Host(loader))
+}
+
+/// Register a loader that checks authorization at native acquisition.
+pub fn register_authorized_native_addon_loader(
+    ctx: Ctx<'_>,
+    loader: AuthorizedNativeAddonLoader,
+) -> Result<()> {
+    register_addon_support(ctx, NativeAddonSupport::Authorized(loader))
+}
+
+fn register_addon_support(ctx: Ctx<'_>, support: NativeAddonSupport) -> Result<()> {
     crate::state::with_state(ctx, |state| {
         if state.contains::<NativeAddonSupport>()? {
             return Err(crate::values::Error::message(
                 "Native addon loader already registered",
             ));
         }
-        state.insert(NativeAddonSupport(loader))?;
+        state.insert(support)?;
         Ok(())
     })
 }
@@ -161,21 +186,27 @@ pub fn load_native_addon<'js>(
     let loader = crate::state::with_state(ctx, |state| {
         state
             .get::<NativeAddonSupport>()
-            .map(|support| support.0)
+            .map(|support| *support)
             .map_err(|_| {
                 crate::values::Error::message("Native addon support is not enabled")
                     .with_code("ERR_DLOPEN_DISABLED")
             })
     })?;
 
-    use crate::permissions::{PermissionKind, check_resource, current};
-    if !current(ctx)?.allows_all(PermissionKind::Addons) {
-        let path = path.to_str().ok_or_else(|| {
+    use crate::permissions::{PathAuthorization, PermissionKind, current};
+    let resource = path.to_str();
+    if resource.is_none() && !current(ctx)?.allows_all(PermissionKind::Addons) {
+        return Err(
             crate::values::Error::message("Cannot authorize a non-Unicode addon path")
-                .with_code("ERR_ACCESS_DENIED")
-        })?;
-        check_resource(ctx, PermissionKind::Addons, path, "native addon loading")?;
+                .with_code("ERR_ACCESS_DENIED"),
+        );
     }
+    let authorization = PathAuthorization::new(
+        ctx,
+        PermissionKind::Addons,
+        resource,
+        "native addon loading",
+    )?;
 
     // The operating system loads libraries from files, so an embedded addon is
     // copied to the host first.
@@ -190,7 +221,19 @@ pub fn load_native_addon<'js>(
         _ => None,
     };
 
-    loader(ctx, extracted.as_deref().unwrap_or(path), exports)
+    let path = extracted.as_deref().unwrap_or(path);
+    match loader {
+        NativeAddonSupport::Authorized(loader) => loader(ctx, path, exports, &authorization),
+        NativeAddonSupport::Host(loader) => {
+            // The custom loader belongs to the embedding host. Recheck before
+            // dispatch, but never hold the gate across arbitrary host callbacks.
+            drop(authorization.lock().map_err(|e| {
+                crate::permissions::path_denial(ctx, &e)
+                    .unwrap_or_else(|| crate::values::Error::message(e.to_string()))
+            })?);
+            loader(ctx, path, exports)
+        }
+    }
 }
 
 type NativeAddonCallback = for<'js> fn(Ctx<'js>) -> Result<()>;

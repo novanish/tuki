@@ -52,7 +52,7 @@ pub fn initialize(ctx: Ctx<'_>) -> Result<()> {
     state::with_state(ctx, |state| {
         state.insert(Descriptors::default())?;
         state.insert(crate::watch::Watchers::default())?;
-        state.insert(tuki_node::descriptor::DescriptorProvider(
+        state.insert(tuki_node::descriptor::DescriptorProviderWithRights(
             duplicate_for_child,
         ))?;
         Ok(())
@@ -61,13 +61,17 @@ pub fn initialize(ctx: Ctx<'_>) -> Result<()> {
 fn table(ctx: Ctx<'_>) -> Result<Descriptors> {
     state::with_state(ctx, |state| Ok(state.get::<Descriptors>()?.clone()))
 }
-fn duplicate_for_child(ctx: Ctx<'_>, fd: u32) -> Result<File> {
+fn duplicate_for_child(ctx: Ctx<'_>, fd: u32) -> Result<tuki_node::descriptor::Descriptor> {
     let entry = entry(&table(ctx)?, fd, "spawn").map_err(|e| e.throw(ctx))?;
     let handle = entry
         .lock()
         .map_err(|_| err(io::Error::other("file lock poisoned"), "spawn").throw(ctx))?;
     match &*handle {
-        Handle::Host(file, _, _) => file.try_clone().map_err(|e| err(e, "spawn").throw(ctx)),
+        Handle::Host(file, read, write) => Ok(tuki_node::descriptor::Descriptor {
+            file: file.try_clone().map_err(|e| err(e, "spawn").throw(ctx))?,
+            read: *read,
+            write: *write,
+        }),
         // Child processes cannot read the embedded filesystem.
         Handle::Embedded(_) => Err(err(bad_fd(), "spawn").throw(ctx)),
     }

@@ -206,9 +206,18 @@ fn start<'js>(
     )
 }
 #[op]
-pub fn ipc_listen<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|e| Error::message(e.to_string()))?;
+pub fn ipc_listen<'js>(ctx: Ctx<'js>, file: String) -> Result<Value<'js>> {
+    // The loopback listener is an implementation detail of an authorized child
+    // process, not a general-purpose network capability.
+    let authorization = super::child_process::check_run(ctx, &file)?;
+    let listener = {
+        let _gate = authorization.lock().map_err(|e| {
+            tuki_core::permissions::path_denial(ctx, &e)
+                .unwrap_or_else(|| Error::message(e.to_string()))
+        })?;
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| Error::message(e.to_string()))?
+    };
     listener
         .set_nonblocking(true)
         .map_err(|e| Error::message(e.to_string()))?;

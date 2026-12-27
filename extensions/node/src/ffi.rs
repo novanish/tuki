@@ -9,6 +9,7 @@ use std::{
 use tuki_core::{
     bytes::{self, Bytes},
     extension, op,
+    permissions::{self, PermissionDescriptor, PermissionKind},
     values::{
         Array, ArrayBuffer, Ctx, Error, IntoJs, NativeObject, Object, Result, Uint8Array, Value,
     },
@@ -184,7 +185,18 @@ impl Scalar {
     }
 }
 
-struct Loaded(Option<Library>);
+struct Loaded {
+    library: Option<Library>,
+    permission: PermissionDescriptor,
+}
+
+impl Loaded {
+    fn check(&self, ctx: Ctx<'_>, api: &str) -> Result<&Library> {
+        let library = self.library.as_ref().ok_or_else(closed)?;
+        permissions::check(ctx, &self.permission, api)?;
+        Ok(library)
+    }
+}
 struct Prepared {
     cif: Cif,
     pointer: usize,
@@ -232,26 +244,38 @@ fn closed() -> Error {
 
 #[op]
 fn ffi_open<'js>(ctx: Ctx<'js>, path: Option<String>) -> Result<NativeObject<'js, Loaded>> {
-    use tuki_core::permissions::{PermissionKind, check_category, check_resource};
-    match path.as_deref() {
-        // A bare library name is resolved by the OS loader; a filesystem rule
-        // cannot authorize an unknown resolved path.
-        Some(path) if std::path::Path::new(path).is_absolute() => {
-            check_resource(ctx, PermissionKind::Ffi, path, "ffi.open")?
-        }
-        _ => check_category(ctx, PermissionKind::Ffi, "ffi.open")?,
-    }
-    NativeObject::new(ctx, Loaded(Some(open_library(path)?)))
+    let authorization = permissions::PathAuthorization::new(
+        ctx,
+        PermissionKind::Ffi,
+        // Loader names and relative paths require category-wide permission.
+        path.as_deref()
+            .filter(|path| std::path::Path::new(path).is_absolute()),
+        "ffi.open",
+    )?;
+    let permission = authorization.descriptor().clone();
+    let library = {
+        let _gate = authorization.lock().map_err(|e| {
+            permissions::path_denial(ctx, &e).unwrap_or_else(|| Error::message(e.to_string()))
+        })?;
+        open_library(path)?
+    };
+    NativeObject::new(
+        ctx,
+        Loaded {
+            library: Some(library),
+            permission,
+        },
+    )
 }
 #[op]
 fn ffi_close(handle: NativeObject<'_, Loaded>) -> Result<()> {
-    handle.borrow_mut()?.0.take();
+    handle.borrow_mut()?.library.take();
     Ok(())
 }
 #[op]
-fn ffi_symbol(handle: NativeObject<'_, Loaded>, name: String) -> Result<String> {
+fn ffi_symbol(ctx: Ctx<'_>, handle: NativeObject<'_, Loaded>, name: String) -> Result<String> {
     let h = handle.borrow()?;
-    Ok(symbol(h.0.as_ref().ok_or_else(closed)?, &name)?.to_string())
+    Ok(symbol(h.check(ctx, "ffi.symbol")?, &name)?.to_string())
 }
 #[op]
 fn ffi_prepare<'js>(
@@ -269,7 +293,7 @@ fn ffi_prepare<'js>(
     if arguments.contains(&Kind::Void) {
         return Err(Error::type_error("void cannot be an argument type"));
     }
-    let pointer = symbol(handle.borrow()?.0.as_ref().ok_or_else(closed)?, &name)?;
+    let pointer = symbol(handle.borrow()?.check(ctx, "ffi.prepare")?, &name)?;
     let cif = Cif::new(arguments.iter().map(|kind| kind.ffi()), result.ffi());
     let prepared = NativeObject::new(
         ctx,
@@ -292,9 +316,7 @@ fn ffi_invoke<'js>(
     _roots: Object<'js>,
 ) -> Result<Value<'js>> {
     let h = handle.borrow()?;
-    if h.0.is_none() {
-        return Err(closed());
-    }
+    h.check(ctx, "ffi.invoke")?;
     let p = prepared.borrow()?;
     if Array::length(&values)? != p.arguments.len() as u64 {
         return Err(Error::type_error("Incorrect FFI argument count"));
@@ -304,6 +326,7 @@ fn ffi_invoke<'js>(
         scalars.push(Scalar::parse(*kind, values.get_index(i as u32)?)?);
     }
     let args: Vec<_> = scalars.iter().map(Scalar::arg).collect();
+    h.check(ctx, "ffi.invoke")?;
     let pointer = CodePtr(p.pointer as *mut c_void);
     // SAFETY: libffi handles ABI-specific register/stack layout. The user is
     // responsible for the actual C function matching the declared signature.

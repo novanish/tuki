@@ -13,7 +13,9 @@ mod syscalls;
 mod table;
 
 use tuki_core::{
-    extension, op, termination,
+    extension, op,
+    permissions::{self, PermissionKind},
+    termination,
     values::{Ctx, IntoJs, NativeObject, Persistent, Result, Value, engine},
 };
 use tuki_wasm::memory::HostMemory;
@@ -56,13 +58,46 @@ impl Wasi {
     ) -> std::result::Result<Self, Errno> {
         let mut table = FdTable::new();
         let names = ["<stdin>", "<stdout>", "<stderr>"];
+        let policy = permissions::current(ctx).map_err(|_| ENOTCAPABLE)?;
+        if !preopens.is_empty()
+            && (!policy.allows_all(PermissionKind::Read)
+                || !policy.allows_all(PermissionKind::Write))
+        {
+            return Err(ENOTCAPABLE);
+        }
 
         for (fd, name) in stdio.into_iter().zip(names) {
             // Tuki's descriptors are its own, so the guest gets a duplicate of the host
             // file. Closing it in the guest leaves the runtime's descriptor open.
-            let file = crate::descriptor::duplicate(ctx, fd).map_err(|_| EBADF)?;
+            let descriptor =
+                crate::descriptor::duplicate_with_rights(ctx, fd).map_err(|_| EBADF)?;
+            let file = descriptor.file;
             let filetype = host::filetype(&file)?;
-            let (base, inheriting) = max_rights(&file, Access::ReadWrite, filetype)?;
+            let (mut base, mut inheriting) = max_rights(&file, Access::ReadWrite, filetype)?;
+            if policy.is_enabled() {
+                // A duplicate cannot widen the rights of the original file.
+                // Standard streams grant data I/O, not filesystem metadata access.
+                if !descriptor.read {
+                    base &= !RIGHT_FD_READ;
+                }
+                if !descriptor.write {
+                    base &= !RIGHT_FD_WRITE;
+                }
+                if !descriptor.read || (fd <= 2 && !policy.allows_all(PermissionKind::Read)) {
+                    base &= !RIGHT_FD_FILESTAT_GET;
+                }
+                if !descriptor.write || (fd <= 2 && !policy.allows_all(PermissionKind::Write)) {
+                    base &= !(RIGHT_FD_FILESTAT_SET_TIMES
+                        | RIGHT_FD_FILESTAT_SET_SIZE
+                        | RIGHT_FD_ALLOCATE
+                        | RIGHT_FD_FDSTAT_SET_FLAGS
+                        | RIGHT_FD_DATASYNC
+                        | RIGHT_FD_SYNC);
+                }
+                // Only explicit preopens grant directory traversal.
+                base &= RIGHTS_REGULAR_FILE_BASE | RIGHT_SOCK_SHUTDOWN;
+                inheriting = 0;
+            }
             let name = name.as_bytes().to_vec();
             let mut entry = Entry::new(file, name.clone(), name, filetype);
             entry.rights_base = base;
@@ -123,6 +158,22 @@ fn call(
     })
 }
 
+/// Preopens are deliberately category-wide capabilities. Do not let an
+/// existing directory descriptor create new host access after revocation.
+fn path_call(
+    ctx: Ctx<'_>,
+    state: &State<'_>,
+    syscall: impl FnOnce(&mut Wasi, &GuestMemory) -> host::HostResult<()>,
+) -> Result<u32> {
+    let policy = permissions::current(ctx)?;
+    call(state, |wasi, memory| {
+        if !policy.allows_all(PermissionKind::Read) || !policy.allows_all(PermissionKind::Write) {
+            return Err(ENOTCAPABLE);
+        }
+        syscall(wasi, memory)
+    })
+}
+
 /// The 64 bits of a BigInt argument, as Node's `Uint64Value()` and `Int64Value()` read them.
 fn bits(value: &Value<'_>) -> Result<u64> {
     let ctx = value.ctx();
@@ -146,9 +197,9 @@ fn wasi_new<'js>(
     stdout: u32,
     stderr: u32,
 ) -> Result<Value<'js>> {
-    use tuki_core::permissions::{PermissionKind, check_category};
+    use tuki_core::permissions::check_category;
     // WASI grants directory capabilities. The guest can resolve paths and
-    // create links below a preopen without consulting the runtime policy.
+    // create links below a preopen. Require both categories at acquisition.
     if !preopens.is_empty() {
         check_category(ctx, PermissionKind::Read, "WASI preopen")?;
         check_category(ctx, PermissionKind::Write, "WASI preopen")?;
@@ -348,6 +399,7 @@ fn wasi_fd_read(state: State<'_>, fd: u32, iovs: u32, len: u32, nread: u32) -> R
 
 #[op]
 fn wasi_fd_readdir(
+    ctx: Ctx<'_>,
     state: State<'_>,
     fd: u32,
     buffer: u32,
@@ -356,7 +408,7 @@ fn wasi_fd_readdir(
     bufused: u32,
 ) -> Result<u32> {
     let cookie = bits(&cookie)?;
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.fd_readdir(memory, fd, buffer, len, cookie, bufused)
     })
 }
@@ -398,14 +450,21 @@ fn wasi_fd_write(state: State<'_>, fd: u32, iovs: u32, len: u32, written: u32) -
 }
 
 #[op]
-fn wasi_path_create_directory(state: State<'_>, fd: u32, path: u32, len: u32) -> Result<u32> {
-    call(&state, |wasi, memory| {
+fn wasi_path_create_directory(
+    ctx: Ctx<'_>,
+    state: State<'_>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Result<u32> {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_create_directory(memory, fd, path, len)
     })
 }
 
 #[op]
 fn wasi_path_filestat_get(
+    ctx: Ctx<'_>,
     state: State<'_>,
     fd: u32,
     flags: u32,
@@ -413,7 +472,7 @@ fn wasi_path_filestat_get(
     len: u32,
     buffer: u32,
 ) -> Result<u32> {
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_filestat_get(memory, fd, flags, path, len, buffer)
     })
 }
@@ -421,6 +480,7 @@ fn wasi_path_filestat_get(
 #[op]
 #[allow(clippy::too_many_arguments)]
 fn wasi_path_filestat_set_times(
+    ctx: Ctx<'_>,
     state: State<'_>,
     fd: u32,
     flags: u32,
@@ -431,7 +491,7 @@ fn wasi_path_filestat_set_times(
     fst_flags: u32,
 ) -> Result<u32> {
     let (atim, mtim) = (bits(&atim)?, bits(&mtim)?);
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_filestat_set_times(memory, fd, flags, path, len, atim, mtim, fst_flags)
     })
 }
@@ -439,6 +499,7 @@ fn wasi_path_filestat_set_times(
 #[op]
 #[allow(clippy::too_many_arguments)]
 fn wasi_path_link(
+    ctx: Ctx<'_>,
     state: State<'_>,
     old_fd: u32,
     old_flags: u32,
@@ -448,7 +509,7 @@ fn wasi_path_link(
     new_path: u32,
     new_len: u32,
 ) -> Result<u32> {
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_link(
             memory, old_fd, old_flags, old_path, old_len, new_fd, new_path, new_len,
         )
@@ -458,6 +519,7 @@ fn wasi_path_link(
 #[op]
 #[allow(clippy::too_many_arguments)]
 fn wasi_path_open(
+    ctx: Ctx<'_>,
     state: State<'_>,
     dirfd: u32,
     dirflags: u32,
@@ -470,7 +532,7 @@ fn wasi_path_open(
     result: u32,
 ) -> Result<u32> {
     let (base, inheriting) = (bits(&base)?, bits(&inheriting)?);
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_open(
             memory, dirfd, dirflags, path, len, oflags, base, inheriting, fdflags, result,
         )
@@ -480,6 +542,7 @@ fn wasi_path_open(
 #[op]
 #[allow(clippy::too_many_arguments)]
 fn wasi_path_readlink(
+    ctx: Ctx<'_>,
     state: State<'_>,
     fd: u32,
     path: u32,
@@ -488,14 +551,20 @@ fn wasi_path_readlink(
     buffer_len: u32,
     bufused: u32,
 ) -> Result<u32> {
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_readlink(memory, fd, path, len, buffer, buffer_len, bufused)
     })
 }
 
 #[op]
-fn wasi_path_remove_directory(state: State<'_>, fd: u32, path: u32, len: u32) -> Result<u32> {
-    call(&state, |wasi, memory| {
+fn wasi_path_remove_directory(
+    ctx: Ctx<'_>,
+    state: State<'_>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Result<u32> {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_remove_directory(memory, fd, path, len)
     })
 }
@@ -503,6 +572,7 @@ fn wasi_path_remove_directory(state: State<'_>, fd: u32, path: u32, len: u32) ->
 #[op]
 #[allow(clippy::too_many_arguments)]
 fn wasi_path_rename(
+    ctx: Ctx<'_>,
     state: State<'_>,
     old_fd: u32,
     old_path: u32,
@@ -511,13 +581,14 @@ fn wasi_path_rename(
     new_path: u32,
     new_len: u32,
 ) -> Result<u32> {
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_rename(memory, old_fd, old_path, old_len, new_fd, new_path, new_len)
     })
 }
 
 #[op]
 fn wasi_path_symlink(
+    ctx: Ctx<'_>,
     state: State<'_>,
     old_path: u32,
     old_len: u32,
@@ -525,14 +596,20 @@ fn wasi_path_symlink(
     new_path: u32,
     new_len: u32,
 ) -> Result<u32> {
-    call(&state, |wasi, memory| {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_symlink(memory, old_path, old_len, fd, new_path, new_len)
     })
 }
 
 #[op]
-fn wasi_path_unlink_file(state: State<'_>, fd: u32, path: u32, len: u32) -> Result<u32> {
-    call(&state, |wasi, memory| {
+fn wasi_path_unlink_file(
+    ctx: Ctx<'_>,
+    state: State<'_>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Result<u32> {
+    path_call(ctx, &state, |wasi, memory| {
         wasi.path_unlink_file(memory, fd, path, len)
     })
 }
@@ -562,7 +639,11 @@ fn wasi_proc_exit(ctx: Ctx<'_>, state: State<'_>, code: u32) -> Result<u32> {
 }
 
 #[op]
-fn wasi_proc_raise(state: State<'_>, signal: u32) -> Result<u32> {
+fn wasi_proc_raise(ctx: Ctx<'_>, state: State<'_>, signal: u32) -> Result<u32> {
+    if state.borrow()?.memory.is_none() {
+        return Ok(NOT_STARTED);
+    }
+    permissions::check_resource(ctx, PermissionKind::Sys, "kill", "wasi.proc_raise")?;
     call(&state, |wasi, _| wasi.proc_raise(signal))
 }
 
