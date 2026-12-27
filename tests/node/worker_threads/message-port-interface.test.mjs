@@ -133,3 +133,32 @@ test('BroadcastChannel ref() and unref() return the channel', () => {
 
     channel.close();
 });
+
+test('receiveMessageOnPort() rejects invalid and forged port receivers', () => {
+    const { port1, port2 } = new MessageChannel();
+    const broadcast = new BroadcastChannel('receive-message-validation');
+
+    try {
+        for (const invalid of [
+            undefined,
+            null,
+            42,
+            'port',
+            {},
+            Object.create(MessagePort.prototype),
+            new Proxy(port1, {}),
+        ]) {
+            assert.throws(() => receiveMessageOnPort(invalid), {
+                name: 'TypeError',
+                code: 'ERR_INVALID_ARG_TYPE',
+            });
+        }
+
+        assert.equal(receiveMessageOnPort(port1), undefined);
+        assert.equal(receiveMessageOnPort(broadcast), undefined);
+    } finally {
+        port1.close();
+        port2.close();
+        broadcast.close();
+    }
+});
