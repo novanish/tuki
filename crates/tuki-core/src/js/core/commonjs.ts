@@ -478,7 +478,14 @@ function requireResolved(
 
     const module = new Module(filename, parent);
 
-    loadModule(module, identity, filename, hooked);
+    try {
+        loadModule(module, identity, filename, hooked);
+    } catch (error) {
+        // Parsing and synchronous ESM evaluation can fail before the default
+        // loader inserts this module in the cache and starts its cleanup guard.
+        removeChild(parent, module);
+        throw error;
+    }
 
     if (key !== undefined) {
         MapPrototypeSet(resolutions, key, resolved);
