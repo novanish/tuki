@@ -5,6 +5,7 @@ declare module 'tuki:udp/ops' {
         host: string,
         family: number,
         port: number,
+        listen: boolean,
     ): Promise<Outcome<[...Address, unknown]>>;
     export function udpBind(
         host: string,
@@ -15,6 +16,8 @@ declare module 'tuki:udp/ops' {
         ipv6Only: boolean,
         recvBuffer: number,
         sendBuffer: number,
+        target: string,
+        targetPort: number,
     ): Promise<Outcome<[unknown, Address]>>;
     export function udpConnect(
         handle: unknown,

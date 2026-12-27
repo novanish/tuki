@@ -45,6 +45,18 @@ pub struct PermissionFlags {
     /// Deny net permission, optionally scoped to comma-separated resources
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
     deny_net: Vec<String>,
+    /// Allow outbound network access, optionally scoped to comma-separated resources
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    allow_net_connect: Vec<String>,
+    /// Deny outbound network access, optionally scoped to comma-separated resources
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    deny_net_connect: Vec<String>,
+    /// Allow listening network access, optionally scoped to comma-separated resources
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    allow_net_listen: Vec<String>,
+    /// Deny listening network access, optionally scoped to comma-separated resources
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    deny_net_listen: Vec<String>,
     /// Allow env permission, optionally scoped to comma-separated resources
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
     allow_env: Vec<String>,
@@ -121,6 +133,8 @@ pub struct PermissionConfig {
     pub read: Option<Rule>,
     pub write: Option<Rule>,
     pub net: Option<Rule>,
+    pub net_connect: Option<Rule>,
+    pub net_listen: Option<Rule>,
     pub env: Option<Rule>,
     pub run: Option<Rule>,
     pub sys: Option<Rule>,
@@ -237,6 +251,10 @@ impl PermissionFlags {
             || !self.deny_write.is_empty()
             || !self.allow_net.is_empty()
             || !self.deny_net.is_empty()
+            || !self.allow_net_connect.is_empty()
+            || !self.deny_net_connect.is_empty()
+            || !self.allow_net_listen.is_empty()
+            || !self.deny_net_listen.is_empty()
             || !self.allow_env.is_empty()
             || !self.deny_env.is_empty()
             || !self.allow_run.is_empty()
@@ -275,6 +293,8 @@ impl PermissionFlags {
                 (PermissionKind::Read, &config.read),
                 (PermissionKind::Write, &config.write),
                 (PermissionKind::Net, &config.net),
+                (PermissionKind::NetConnect, &config.net_connect),
+                (PermissionKind::NetListen, &config.net_listen),
                 (PermissionKind::Env, &config.env),
                 (PermissionKind::Run, &config.run),
                 (PermissionKind::Sys, &config.sys),
@@ -322,6 +342,34 @@ impl PermissionFlags {
         builder = add_cli(builder, PermissionKind::Write, &self.deny_write, true, &cwd)?;
         builder = add_cli(builder, PermissionKind::Net, &self.allow_net, false, &cwd)?;
         builder = add_cli(builder, PermissionKind::Net, &self.deny_net, true, &cwd)?;
+        builder = add_cli(
+            builder,
+            PermissionKind::NetConnect,
+            &self.allow_net_connect,
+            false,
+            &cwd,
+        )?;
+        builder = add_cli(
+            builder,
+            PermissionKind::NetConnect,
+            &self.deny_net_connect,
+            true,
+            &cwd,
+        )?;
+        builder = add_cli(
+            builder,
+            PermissionKind::NetListen,
+            &self.allow_net_listen,
+            false,
+            &cwd,
+        )?;
+        builder = add_cli(
+            builder,
+            PermissionKind::NetListen,
+            &self.deny_net_listen,
+            true,
+            &cwd,
+        )?;
         builder = add_cli(builder, PermissionKind::Env, &self.allow_env, false, &cwd)?;
         builder = add_cli(builder, PermissionKind::Env, &self.deny_env, true, &cwd)?;
         builder = add_cli(builder, PermissionKind::Run, &self.allow_run, false, &cwd)?;
@@ -449,6 +497,40 @@ mod tests {
         #[command(flatten)]
         flags: PermissionFlags,
         script: Option<String>,
+    }
+
+    #[test]
+    fn directional_flags_and_config_merge() {
+        let cli = Cli::try_parse_from([
+            "tuki",
+            "--allow-net",
+            "--deny-net-connect=:443",
+            "--allow-net-listen=:3000,localhost:8080",
+            "--no-prompt",
+            "main.js",
+        ])
+        .unwrap();
+        let config = PermissionConfig {
+            net_listen: Some(Rule::Combined {
+                allow: None,
+                deny: Some(Scope::Resources(vec!["localhost:3000".into()])),
+            }),
+            ..Default::default()
+        };
+        let policy = cli
+            .flags
+            .build(Some((&config, &std::env::current_dir().unwrap())))
+            .unwrap();
+        let has = |kind, resource| {
+            policy
+                .query(&PermissionDescriptor::new(kind, resource).unwrap())
+                .granted()
+        };
+        assert!(!has(PermissionKind::NetConnect, "localhost:443"));
+        assert!(has(PermissionKind::NetListen, "localhost:443"));
+        assert!(!has(PermissionKind::NetListen, "localhost:3000"));
+        assert!(has(PermissionKind::NetListen, "localhost:8080"));
+        assert!(has(PermissionKind::NetConnect, "localhost:8080"));
     }
 
     #[test]

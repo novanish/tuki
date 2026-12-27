@@ -1199,9 +1199,14 @@ pub(crate) fn load_addon<'js>(
     ctx: Ctx<'js>,
     path: &Path,
     exports: Value<'js>,
+    authorization: &tuki_core::permissions::PathAuthorization,
 ) -> Result<Value<'js>> {
     {
         retain_symbols();
+        let gate = authorization.lock().map_err(|e| {
+            tuki_core::permissions::path_denial(ctx, &e)
+                .unwrap_or_else(|| Error::message(e.to_string()))
+        })?;
         let path = path.canonicalize()?;
         // SAFETY: loading arbitrary native code is the explicit purpose of .node.
         #[cfg(unix)]
@@ -1222,6 +1227,7 @@ pub(crate) fn load_addon<'js>(
         let library = library.map_err(|error| {
             Error::message(format!("{}: {error}", path.display())).with_code("ERR_DLOPEN_FAILED")
         })?;
+        drop(gate);
         let register: Registration = unsafe {
             *library
                 .get::<Registration>(b"napi_register_module_v1\0")

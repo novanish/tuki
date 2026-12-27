@@ -210,6 +210,8 @@ fn node_scope(scope: &str) -> &'static [tuki_core::permissions::PermissionKind] 
         "addons" => &[Addons],
         "ffi" => &[Ffi],
         "net" => &[Net],
+        "net-connect" => &[NetConnect],
+        "net-listen" => &[NetListen],
         "inspector" => &[Inspector],
         _ => &[],
     }
@@ -317,22 +319,25 @@ pub fn process_cwd() -> Result<String> {
 /// Changes the working directory of the whole host process.
 #[tuki_core::op]
 pub fn process_chdir(ctx: Ctx<'_>, directory: String) -> Result<()> {
-    tuki_core::permissions::check_resource(
-        ctx,
-        tuki_core::permissions::PermissionKind::Read,
-        &directory,
-        "process.chdir",
-    )?;
-    tuki_core::permissions::check_resource(
-        ctx,
-        tuki_core::permissions::PermissionKind::Sys,
-        "chdir",
-        "process.chdir",
-    )?;
+    use tuki_core::permissions::{self, PathAuthorization, PermissionKind};
+    let authorization =
+        PathAuthorization::new(ctx, PermissionKind::Read, Some(&directory), "process.chdir")?;
+    permissions::check_resource(ctx, PermissionKind::Sys, "chdir", "process.chdir")?;
     if !state::with_state(ctx, |state| Ok(state.get::<ProcessChdir>().is_ok()))? {
         return Err(tuki_core::values::Error::message(
             "Changing the host working directory is unavailable",
         ));
+    }
+    let _gate = authorization.lock().map_err(|e| {
+        permissions::path_denial(ctx, &e)
+            .unwrap_or_else(|| tuki_core::values::Error::message(e.to_string()))
+    })?;
+    let sys = permissions::PermissionDescriptor::new(PermissionKind::Sys, "chdir")?;
+    if !permissions::current(ctx)?.query(&sys).granted() {
+        return Err(
+            tuki_core::values::Error::message("Requires sys access to chdir")
+                .with_code("ERR_ACCESS_DENIED"),
+        );
     }
     std::env::set_current_dir(&directory).map_err(|error| {
         // libuv reports the previous directory as the path and the argument as dest.

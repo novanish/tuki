@@ -1,9 +1,10 @@
 //! Datagram transport shared by tuki:udp and node:dgram. No JS values cross threads.
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{
+    collections::VecDeque,
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
@@ -36,6 +37,7 @@ impl<'js, T: IntoJs<'js>> IntoJs<'js> for Outcome<T> {
 
 struct Handle {
     socket: Option<Arc<UdpSocket>>,
+    peers: Option<Arc<Mutex<VecDeque<SocketAddr>>>>,
     closed: watch::Sender<bool>,
     receive: Option<TaskId>,
     writable: Option<TaskId>,
@@ -77,7 +79,7 @@ impl<'js> IntoJs<'js> for Address {
     }
 }
 
-struct Bound(UdpSocket);
+struct Bound(UdpSocket, bool);
 impl<'js> IntoJs<'js> for Bound {
     fn into_js(self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         let addr = self
@@ -88,6 +90,7 @@ impl<'js> IntoJs<'js> for Bound {
             ctx,
             Handle {
                 socket: Some(Arc::new(self.0)),
+                peers: self.1.then(|| Arc::new(Mutex::new(VecDeque::new()))),
                 closed: watch::channel(false).0,
                 receive: None,
                 writable: None,
@@ -162,18 +165,32 @@ impl<'js> IntoJs<'js> for ResolvedDestination {
 }
 
 #[op]
-fn udp_resolve<'js>(ctx: Ctx<'js>, host: String, family: u32, port: u32) -> Result<Promise<'js>> {
+fn udp_resolve<'js>(
+    ctx: Ctx<'js>,
+    host: String,
+    family: u32,
+    port: u32,
+    listen: bool,
+) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &host, port, "udp_resolve")?;
+    let kind = if listen {
+        tuki_core::permissions::PermissionKind::NetListen
+    } else {
+        tuki_core::permissions::PermissionKind::NetConnect
+    };
+    tuki_core::permissions::check_net_kind(ctx, kind, &host, port, "udp_resolve")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     let cache = tuki_core::dns_cache::cache(ctx)?;
     ops::spawn(ctx, async move {
         let result = cache.resolve(&host, port).await.and_then(|addresses| {
             addresses
                 .into_iter()
                 .find(|addr| {
-                    family == 0
+                    (family == 0
                         || (family == 4 && addr.is_ipv4())
-                        || (family == 6 && addr.is_ipv6())
+                        || (family == 6 && addr.is_ipv6()))
+                        && tuki_core::permissions::check_resolved_net(&policy, kind, &host, *addr)
+                            .is_ok()
                 })
                 .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
         });
@@ -196,12 +213,53 @@ fn udp_bind<'js>(
     ipv6_only: bool,
     recv_buffer: u32,
     send_buffer: u32,
+    target: String,
+    target_port: u32,
 ) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &host, port, "udp_bind")?;
+    let policy = tuki_core::permissions::current(ctx)?;
+    let implicit = !target.is_empty();
+    let limited = if implicit {
+        if port != 0 {
+            return Err(Error::type_error("Invalid implicit UDP bind"));
+        }
+        let target_port =
+            u16::try_from(target_port).map_err(|_| Error::range_error("Invalid port"))?;
+        tuki_core::permissions::check_net_connect(ctx, &target, target_port, "udp_bind")?;
+        if policy.allows_all(tuki_core::permissions::PermissionKind::NetListen) {
+            false
+        } else {
+            let resource = if host.contains(':') {
+                format!("[{host}]:0")
+            } else {
+                format!("{host}:0")
+            };
+            let descriptor = tuki_core::permissions::PermissionDescriptor::new(
+                tuki_core::permissions::PermissionKind::NetListen,
+                &resource,
+            )
+            .map_err(|error| Error::type_error(error.to_string()))?;
+            !policy.query(&descriptor).granted()
+        }
+    } else {
+        tuki_core::permissions::check_net_listen(ctx, &host, port, "udp_bind")?;
+        false
+    };
     ops::spawn(ctx, async move {
         let result = async {
             let addr = resolve(&host, port, family).await?;
+            let permitted = tuki_core::permissions::check_resolved_net(
+                &policy,
+                tuki_core::permissions::PermissionKind::NetListen,
+                &host,
+                addr,
+            );
+            let limited = if implicit {
+                limited || permitted.is_err()
+            } else {
+                permitted?;
+                false
+            };
             let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
             socket.set_reuse_address(reuse_addr)?;
             if reuse_port {
@@ -231,7 +289,7 @@ fn udp_bind<'js>(
             }
             socket.bind(&addr.into())?;
             socket.set_nonblocking(true)?;
-            UdpSocket::from_std(socket.into()).map(Bound)
+            UdpSocket::from_std(socket.into()).map(|socket| Bound(socket, limited))
         }
         .await;
         Ok::<_, String>(Outcome(result))
@@ -247,7 +305,8 @@ fn udp_connect<'js>(
     family: u32,
 ) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &host, port, "udp_connect")?;
+    tuki_core::permissions::check_net_connect(ctx, &host, port, "udp_connect")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     let cache = tuki_core::dns_cache::cache(ctx)?;
     let (socket, mut closed, referenced) = {
         let h = handle.borrow()?;
@@ -266,6 +325,9 @@ fn udp_connect<'js>(
                         let addr = cache.resolve(&host, port).await?.into_iter()
                             .find(|addr| family == 0 || (family == 4 && addr.is_ipv4()) || (family == 6 && addr.is_ipv6()))
                             .ok_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable))?;
+                        tuki_core::permissions::check_resolved_net(
+                            &policy, tuki_core::permissions::PermissionKind::NetConnect, &host, addr,
+                        )?;
                         socket.connect(addr).await?;
                         socket.peer_addr().map(|addr| Some(Address(addr)))
                     } => result,
@@ -281,9 +343,14 @@ fn udp_connect<'js>(
 
 #[op]
 fn udp_receive<'js>(ctx: Ctx<'js>, handle: NativeObject<'js, Handle>) -> Result<Promise<'js>> {
-    let (socket, mut closed, referenced) = {
+    let (socket, mut closed, referenced, peers) = {
         let h = handle.borrow()?;
-        (h.socket()?, h.closed.subscribe(), h.referenced)
+        (
+            h.socket()?,
+            h.closed.subscribe(),
+            h.referenced,
+            h.peers.clone(),
+        )
     };
     let (promise, task) = ops::spawn_tracked(
         ctx,
@@ -298,9 +365,17 @@ fn udp_receive<'js>(ctx: Ctx<'js>, handle: NativeObject<'js, Handle>) -> Result<
                         // One receive consumes exactly one packet, including zero-length packets.
                         // 65536 bytes covers the maximum ordinary IPv4/IPv6 UDP payload.
                         let mut bytes = vec![0; 65536];
-                        let (n, from) = socket.recv_from(&mut bytes).await?;
-                        bytes.truncate(n);
-                        Ok(Some(Datagram(Bytes(bytes), from)))
+                        loop {
+                            let (n, from) = socket.recv_from(&mut bytes).await?;
+                            if let Some(peers) = &peers
+                                && socket.peer_addr().ok() != Some(from)
+                                && !peers.lock().unwrap_or_else(|error| error.into_inner()).contains(&from)
+                            {
+                                continue;
+                            }
+                            bytes.truncate(n);
+                            break Ok(Some(Datagram(Bytes(bytes), from)));
+                        }
                     } => result,
                 }
             };
@@ -321,33 +396,63 @@ fn udp_send<'js>(
     port: u32,
     resolved: Option<NativeObject<'js, ResolvedDestination>>,
 ) -> Result<Value<'js>> {
+    let policy = tuki_core::permissions::current(ctx)?;
     let resolved = resolved
         .map(|handle| -> Result<_> {
             let destination = handle.borrow()?;
             if u32::from(destination.address.port()) != port {
                 return Err(Error::type_error("Mismatched destination port"));
             }
-            tuki_core::permissions::check_net(
+            tuki_core::permissions::check_net_connect(
                 ctx,
                 &destination.host,
                 destination.address.port(),
                 "udp_send",
             )?;
+            tuki_core::permissions::check_resolved_net(
+                &policy,
+                tuki_core::permissions::PermissionKind::NetConnect,
+                &destination.host,
+                destination.address,
+            )
+            .map_err(|error| Error::message(error.to_string()).with_code("ERR_ACCESS_DENIED"))?;
             Ok(destination.address)
         })
         .transpose()?;
     if resolved.is_none() && !host.is_empty() {
         let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-        tuki_core::permissions::check_net(ctx, &host, port, "udp_send")?;
+        tuki_core::permissions::check_net_connect(ctx, &host, port, "udp_send")?;
     }
-    let socket = handle.borrow()?.socket()?;
-    let result = if let Some(address) = resolved {
-        socket.try_send_to(&bytes.0, address)
+    let handle = handle.borrow()?;
+    let socket = handle.socket()?;
+    let destination = if let Some(address) = resolved {
+        Ok(Some(address))
     } else if host.is_empty() {
-        socket.try_send(&bytes.0)
+        Ok(None)
     } else {
-        literal(&host, port).and_then(|addr| socket.try_send_to(&bytes.0, addr))
+        literal(&host, port).map(Some)
     };
+    let result = destination.and_then(|destination| {
+        if let Some(address) = destination {
+            let mut peers = handle
+                .peers
+                .as_ref()
+                .map(|peers| peers.lock().unwrap_or_else(|error| error.into_inner()));
+            let sent = socket.try_send_to(&bytes.0, address)?;
+            if let Some(peers) = &mut peers {
+                // Keep a bounded history of outbound peers. An implicit UDP
+                // client cannot receive unsolicited packets from other endpoints.
+                peers.retain(|peer| *peer != address);
+                if peers.len() == 1024 {
+                    peers.pop_front();
+                }
+                peers.push_back(address);
+            }
+            Ok(sent)
+        } else {
+            socket.try_send(&bytes.0)
+        }
+    });
     let result = match result {
         Ok(n) if n == bytes.0.len() => Ok(true),
         Ok(_) => Err(io::ErrorKind::WriteZero.into()),
@@ -531,7 +636,7 @@ fn ipv6_interface(value: &str) -> io::Result<u32> {
     index.parse().map_err(|_| invalid())
 }
 
-#[op(permissions(net))]
+#[op(permissions(net_listen))]
 fn udp_membership<'js>(
     ctx: Ctx<'js>,
     handle: NativeObject<'js, Handle>,
@@ -540,7 +645,14 @@ fn udp_membership<'js>(
     source: String,
     join: bool,
 ) -> Result<Value<'js>> {
-    let socket = handle.borrow()?.socket()?;
+    let handle = handle.borrow()?;
+    if handle.peers.is_some() {
+        return Err(
+            Error::message("Multicast requires an explicit listen binding")
+                .with_code("ERR_ACCESS_DENIED"),
+        );
+    }
+    let socket = handle.socket()?;
     let sock = SockRef::from(&*socket);
     let result = (|| -> io::Result<bool> {
         match group.parse::<IpAddr>().map_err(|_| invalid())? {

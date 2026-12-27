@@ -72,7 +72,8 @@ pub fn h2_connect<'js>(
     timeout: u32,
 ) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &host, port, "http2.connect")?;
+    tuki_core::permissions::check_net_connect(ctx, &host, port, "http2.connect")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     let tls = tls
         .map(|handle| -> Result<_> {
             let config = handle.borrow()?.clone();
@@ -84,10 +85,22 @@ pub fn h2_connect<'js>(
     let (promise, _) = ops::spawn_tracked(
         ctx,
         async move {
-            let addresses = cache
+            let mut addresses = cache
                 .resolve(&host, port)
                 .await
                 .map_err(|e| e.to_string())?;
+            addresses.retain(|addr| {
+                tuki_core::permissions::check_resolved_net(
+                    &policy,
+                    tuki_core::permissions::PermissionKind::NetConnect,
+                    &host,
+                    *addr,
+                )
+                .is_ok()
+            });
+            if addresses.is_empty() {
+                return Err("No permitted connection address".to_owned());
+            }
             let stream = TcpStream::connect(addresses.as_slice())
                 .await
                 .map_err(|e| e.to_string())?;

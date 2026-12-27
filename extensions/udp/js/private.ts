@@ -72,10 +72,18 @@ export async function resolve(
     hostname: string,
     family: number,
     destination = 0,
+    listen = false,
 ): Promise<[...Address, unknown]> {
-    return unwrap(await udpResolve(host(hostname), family, port(destination)), 'getaddrinfo');
+    return unwrap(
+        await udpResolve(host(hostname), family, port(destination), listen),
+        'getaddrinfo',
+    );
 }
-export async function bind(options: BindOptions): Promise<[unknown, Address]> {
+export async function bind(
+    options: BindOptions,
+    target = '',
+    targetPort = 0,
+): Promise<[unknown, Address]> {
     return unwrap(
         await udpBind(
             host(options.hostname),
@@ -86,6 +94,8 @@ export async function bind(options: BindOptions): Promise<[unknown, Address]> {
             options.ipv6Only === true,
             uint(options.recvBufferSize ?? 0),
             uint(options.sendBufferSize ?? 0),
+            target,
+            targetPort,
         ),
         'bind',
     );

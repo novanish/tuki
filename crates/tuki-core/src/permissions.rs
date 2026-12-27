@@ -45,7 +45,7 @@ fn denied(ctx: Ctx<'_>, error: PermissionDenied) -> Error {
         PermissionKind::Worker => "WorkerThreads",
         PermissionKind::Addons => "Addons",
         PermissionKind::Ffi => "FFI",
-        PermissionKind::Net => "Network",
+        PermissionKind::Net | PermissionKind::NetConnect | PermissionKind::NetListen => "Network",
         PermissionKind::Inspector => "Inspector",
         PermissionKind::Env => "Environment",
         PermissionKind::Sys => "System",
@@ -93,8 +93,88 @@ pub fn check_path(
         .map_err(|error| denied(ctx, error))
 }
 
+/// A checked path (or an unresolved loader/command name, which needs a whole
+/// category). Revalidate it immediately before acquisition, under PATH_GATE.
+pub struct PathAuthorization {
+    policy: PermissionsContainer,
+    descriptor: PermissionDescriptor,
+    path: Option<String>,
+}
+
+impl PathAuthorization {
+    pub fn new(ctx: Ctx<'_>, kind: PermissionKind, path: Option<&str>, api: &str) -> Result<Self> {
+        let policy = current(ctx)?;
+        let path = path.filter(|_| policy.is_enabled()).map(str::to_owned);
+        let descriptor = match &path {
+            Some(path) => PermissionDescriptor::new(kind, path)
+                .map_err(|e| Error::message(e.to_string()).with_code("ERR_ACCESS_DENIED"))?,
+            None => PermissionDescriptor::category(kind),
+        };
+        check(ctx, &descriptor, api)?;
+        Ok(Self {
+            policy,
+            descriptor,
+            path,
+        })
+    }
+
+    pub fn descriptor(&self) -> &PermissionDescriptor {
+        &self.descriptor
+    }
+
+    /// Never prompt while holding the path gate. If a prompt or a concurrent
+    /// Tuki filesystem operation changes the target or policy, fail closed.
+    /// Drop the guard immediately after acquisition, before callbacks or awaits.
+    pub fn lock(&self) -> std::io::Result<Option<std::sync::MutexGuard<'static, ()>>> {
+        if !self.policy.is_enabled() {
+            return Ok(None);
+        }
+        let gate = PATH_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = match &self.path {
+            Some(path) => PermissionDescriptor::new(self.descriptor.kind(), path).ok(),
+            None => Some(self.descriptor.clone()),
+        };
+        if current.as_ref() != Some(&self.descriptor)
+            || !self.policy.query(&self.descriptor).granted()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                PermissionDenied(self.descriptor.clone()),
+            ));
+        }
+        Ok(Some(gate))
+    }
+}
+
+/// Preserve permission error metadata when a queued acquisition fails its
+/// second check. Ordinary OS access errors retain their existing error mapping.
+pub fn path_denial(ctx: Ctx<'_>, error: &std::io::Error) -> Option<Error> {
+    error
+        .get_ref()?
+        .downcast_ref::<PermissionDenied>()
+        .map(|error| denied(ctx, PermissionDenied(error.0.clone())))
+}
+
 pub fn check_net(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
-    if current(ctx)?.allows_all(PermissionKind::Net) {
+    check_net_kind(ctx, PermissionKind::Net, host, port, api)
+}
+
+pub fn check_net_connect(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
+    check_net_kind(ctx, PermissionKind::NetConnect, host, port, api)
+}
+
+pub fn check_net_listen(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
+    check_net_kind(ctx, PermissionKind::NetListen, host, port, api)
+}
+
+pub fn check_net_kind(
+    ctx: Ctx<'_>,
+    kind: PermissionKind,
+    host: &str,
+    port: u16,
+    api: &str,
+) -> Result<()> {
+    if current(ctx)?.allows_all(kind) {
         return Ok(());
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -103,5 +183,34 @@ pub fn check_net(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
     } else {
         format!("{host}:{port}")
     };
-    check_resource(ctx, PermissionKind::Net, &resource, api)
+    check_resource(ctx, kind, &resource, api)
+}
+
+/// Check the actual address selected by native DNS resolution. The original
+/// hostname grant authorizes the lookup, but must not override an IP denial.
+pub fn check_resolved_net(
+    policy: &PermissionsContainer,
+    kind: PermissionKind,
+    host: &str,
+    address: std::net::SocketAddr,
+) -> std::io::Result<()> {
+    if policy.allows_all(kind) {
+        return Ok(());
+    }
+    let descriptor = PermissionDescriptor::new(kind, &address.to_string())?;
+    if policy.explicitly_denies(&descriptor)
+        || (kind == PermissionKind::NetListen
+            && address.ip().is_unspecified()
+            && !host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            PermissionDenied(descriptor),
+        ));
+    }
+    Ok(())
 }

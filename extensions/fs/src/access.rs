@@ -109,7 +109,21 @@ impl Access {
         for (kind, name, mode) in &self.paths {
             self.check_current(*kind, Path::new(name), *mode)?;
         }
-        if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
+        // The special-file check must use the same final-link semantics as the
+        // authorized open. An exclusive or no-follow open must not inspect the
+        // target of a symlink that the caller was only allowed to access as an entry.
+        let follows = self
+            .paths
+            .iter()
+            .any(|(_, name, mode)| Path::new(name) == path && *mode == PathAccess::Follow);
+        let metadata = if follows {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        };
+        if metadata.is_ok_and(|metadata| {
+            !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink()
+        }) {
             // Special files can block while opening or expose capabilities
             // unrelated to the pathname. Require full grants and do not
             // serialize their potentially blocking open against other opens.

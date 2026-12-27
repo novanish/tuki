@@ -5,17 +5,48 @@ use tuki_core::{
     values::{Ctx, Result},
 };
 
+/// A duplicated descriptor and the rights granted when it was opened.
+pub struct Descriptor {
+    pub file: File,
+    pub read: bool,
+    pub write: bool,
+}
+
 pub struct DescriptorProvider(pub for<'a> fn(Ctx<'a>, u32) -> Result<File>);
+pub struct DescriptorProviderWithRights(pub for<'a> fn(Ctx<'a>, u32) -> Result<Descriptor>);
 
 pub fn duplicate(ctx: Ctx<'_>, fd: u32) -> Result<File> {
+    Ok(duplicate_with_rights(ctx, fd)?.file)
+}
+
+pub fn duplicate_with_rights(ctx: Ctx<'_>, fd: u32) -> Result<Descriptor> {
     if fd <= 2 {
-        return standard(fd).map_err(|e| crate::uv::throw_context(ctx, &e, "spawn", None, None));
+        let file =
+            standard(fd).map_err(|e| crate::uv::throw_context(ctx, &e, "spawn", None, None))?;
+        return Ok(Descriptor {
+            file,
+            read: fd == 0,
+            write: fd != 0,
+        });
+    }
+    let provider = state::with_state(ctx, |state| {
+        Ok(state
+            .get::<DescriptorProviderWithRights>()
+            .ok()
+            .map(|p| p.0))
+    })?;
+    if let Some(provider) = provider {
+        return provider(ctx, fd);
     }
     let provider = state::with_state(ctx, |state| {
         Ok(state.get::<DescriptorProvider>().ok().map(|p| p.0))
     })?;
     if let Some(provider) = provider {
-        return provider(ctx, fd);
+        return Ok(Descriptor {
+            file: provider(ctx, fd)?,
+            read: false,
+            write: false,
+        });
     }
     #[cfg(unix)]
     let error = io::Error::from_raw_os_error(libc::EBADF);

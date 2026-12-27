@@ -32,6 +32,11 @@ declare module 'tuki:tcp/ops' {
         ipv6Only: boolean,
         reusePort: boolean,
     ): Promise<Outcome<Listener>>;
+    export function tcpResolveConnect(
+        host: string,
+        port: number,
+        family: number,
+    ): Promise<Outcome<[string, number, unknown]>>;
     export function tcpConnectStart(
         hostname: string,
         port: number,
@@ -40,6 +45,7 @@ declare module 'tuki:tcp/ops' {
         family: number,
         referenced: boolean,
         attemptTimeout: number,
+        resolved?: unknown,
     ): [unknown, Promise<Outcome<Connection | undefined>>];
     export function tcpBindPath(
         path: string,

@@ -72,21 +72,24 @@ needs. `--no-prompt` by itself enables the policy without granting any category.
 ## Permission categories
 
 Each category has an allow flag and a deny flag. The names in the first column are
-also used in configuration and permission descriptors.
+also used in permission descriptors. Configuration uses `netConnect` and
+`netListen` for the directional network categories.
 
-| Name        | Controls                                                  | Optional resource                 |
-| ----------- | --------------------------------------------------------- | --------------------------------- |
-| `read`      | Filesystem reads, metadata, directory listing and watches | File or directory path            |
-| `write`     | Filesystem writes and mutations                           | File or directory path            |
-| `net`       | Network connections, listening sockets and DNS            | Hostname or IP, optionally a port |
-| `env`       | Reading and modifying `process.env`                       | Environment variable name         |
-| `run`       | Launching child processes                                 | Executable path                   |
-| `sys`       | Selected host information and process operations          | Operation name                    |
-| `ffi`       | Dynamic libraries and native memory access                | Library path                      |
-| `addons`    | Loading native Node-API addons                            | Addon path                        |
-| `worker`    | Creating Web Workers and Node worker threads              | None                              |
-| `import`    | Reserved for future import permission checks              | Path                              |
-| `inspector` | Reserved for future inspector connections                 | None                              |
+| Name          | Controls                                                  | Optional resource                 |
+| ------------- | --------------------------------------------------------- | --------------------------------- |
+| `read`        | Filesystem reads, metadata, directory listing and watches | File or directory path            |
+| `write`       | Filesystem writes and mutations                           | File or directory path            |
+| `net`         | Both network directions                                   | Hostname or IP, optionally a port |
+| `net-connect` | Outbound network connections and explicit DNS queries     | Hostname, IP or port              |
+| `net-listen`  | Network listeners and explicit UDP binds                  | Hostname, IP or port              |
+| `env`         | Reading and modifying `process.env`                       | Environment variable name         |
+| `run`         | Launching child processes                                 | Executable path                   |
+| `sys`         | Selected host information and process operations          | Operation name                    |
+| `ffi`         | Dynamic libraries and native memory access                | Library path                      |
+| `addons`      | Loading native Node-API addons                            | Addon path                        |
+| `worker`      | Creating Web Workers and Node worker threads              | None                              |
+| `import`      | Reserved for future import permission checks              | Path                              |
+| `inspector`   | Reserved for future inspector connections                 | None                              |
 
 Remote imports and inspector connections are not supported. Ordinary local module
 loading is not controlled by `read` or `import`. The `worker` and `inspector` flags do
@@ -127,6 +130,11 @@ directories it creates.
 
 Fetching a `file:` URL checks filesystem read permission as well.
 
+Standard input, output and error are host-provided streams. In restricted mode,
+stdio and TTY APIs cannot access arbitrary numeric OS descriptors beyond 0, 1 and
+2, even if those numbers happen to identify files or sockets in the host process.
+Use runtime-owned descriptors returned by filesystem APIs for other files.
+
 Filesystem permission does not restrict loading JavaScript, TypeScript, JSON or
 other [supported module formats](/docs/modules) through ESM import, dynamic
 `import()` or CommonJS `require()`. Do not use a read denial to hide secrets in
@@ -134,29 +142,59 @@ importable files. Native addons still require the separate `addons` permission.
 
 ### Network
 
-Use hostnames, IP addresses and optional port numbers, without a URL scheme or path.
-A hostname without a port matches that host on any port. Host names are matched
-case-insensitively. IPv6 addresses with a port must use brackets.
+Grant `net-connect` to initiate outbound connections and `net-listen` to bind
+listening sockets. The existing `net` permission grants or denies both directions.
+A denial in either direction still applies when using `--allow-net` or `-A`.
 
 ```sh
-tuki --allow-net=api.example.com:443,127.0.0.1:3000 main.mjs
-tuki --allow-net='[::1]:8080' main.mjs
-tuki --allow-net=localhost main.mjs
+tuki --allow-net-listen=:3000 --no-prompt server.mjs
+tuki --allow-net-connect=api.example.com:443 --no-prompt client.mjs
+tuki --allow-net-listen=localhost:3000,:8080 --allow-net-connect=api.example.com:443 main.mjs
+tuki --allow-net --deny-net-listen main.mjs
 ```
 
-Rules are specific to the named host. Wildcards and URL-based rules are not supported.
-Allowing `example.com` does not automatically allow `api.example.com` or an unrelated
-IP address.
+Use hostnames, IP addresses and optional port numbers without a URL scheme or path.
+Hostnames are case-insensitive. IPv6 addresses with ports must use brackets.
 
-Network checks apply to HTTP requests, redirects, WebSocket connections, TCP and UDP
-operations, HTTP server binds and DNS operations. A standalone DNS lookup checks the
-hostname without a port, so a port-specific grant alone does not authorize it. UDP multicast
-membership requires category-wide network permission.
-Unix domain sockets require category-wide network permission and filesystem access
-to the socket path (read for connecting, write for binding).
+| Resource         | Meaning                                   |
+| ---------------- | ----------------------------------------- |
+| `localhost:3000` | Specific hostname and port                |
+| `127.0.0.1:3000` | Specific IPv4 address and port            |
+| `[::1]:3000`     | Specific IPv6 address and port            |
+| `:3000`          | Any host or interface on port 3000        |
+| `localhost`      | Specific hostname on any port             |
+| `0.0.0.0:3000`   | IPv4 wildcard bind                        |
+| `[::]:3000`      | IPv6 wildcard bind (may also expose IPv4) |
+| `127.0.0.1:0`    | An OS-assigned ephemeral listen port      |
 
-Network rules authorize the host and port supplied to the checked operation. They do
-not implement a packet firewall or defend against DNS rebinding.
+A grant for localhost does not permit an all-interface bind. A wildcard listen
+request is rejected if it overlaps a narrower explicit denial. Port zero is
+conservatively rejected when a denial overlaps a possible assigned port.
+Subdomain wildcards and URL-based rules are not supported.
+
+Outbound checks apply to HTTP requests and redirects, WebSocket clients, TCP/TLS
+connections, UDP destinations and DNS queries. Listening checks apply to HTTP,
+TCP/TLS listeners and explicit UDP binds. An accepted TCP connection can respond
+without outbound permission. Outbound connections do not need listen permission
+to receive responses or use an ephemeral local source port.
+
+A standalone DNS lookup checks the hostname without a port. DNS resolution inside
+an authorized transport operation does not require a separate grant. Resolved
+IP addresses are checked against explicit IP denials. Restricted Fetch requests
+pin the checked addresses for that request rather than reusing an unchecked
+connection pool. These rules are not a packet firewall or a general DNS security
+mechanism. Hostname grants do not authorize an unrelated IP address supplied by
+the application.
+
+An implicitly bound UDP client can receive replies from its connected peer or
+the most recent 1024 outbound destinations. An explicit UDP binding requires
+listen permission, and sending to a new remote endpoint requires connect
+permission. UDP multicast membership requires a category-wide listen grant and
+a listener-capable binding. Unix domain sockets still require the entire
+`net` permission and filesystem access to the socket path (read for connecting,
+write for binding). Both grants are checked again before the socket is acquired.
+Closing a listener removes only its original socket entry, even if permissions
+have since been revoked.
 
 ### Environment and system
 
@@ -185,7 +223,8 @@ The following `sys` resource names are used by guarded system APIs:
 | `uid`, `gid`        | Process credentials and supplementary groups |
 | `chdir`             | `process.chdir()` (also checks read access)  |
 | `umask`             | Changing `process.umask()`                   |
-| `kill`              | `process.kill()`                             |
+| `kill`              | `process.kill()`, WASI `proc_raise`          |
+| `signal`            | Installing a process signal listener         |
 
 Changing the host process title requires category-wide `sys` permission. Not every
 piece of process metadata or system information is permission-gated.
@@ -198,6 +237,16 @@ requires category-wide `run` permission. The same distinction applies to opening
 a native library through `ffi`: an absolute library path can be checked against a
 scoped rule, while a loader-resolved name requires category-wide permission.
 Raw native pointer operations also require category-wide `ffi` permission.
+Looking up new symbols, preparing native functions and invoking a previously
+prepared function recheck the permission used to open the library. A scoped
+library grant is sufficient for these operations, but not for raw pointer access.
+Closing a library does not need a grant.
+
+Tuki rechecks authorized executable and library paths immediately before spawning
+a subprocess or opening native code, including after a host permission prompt.
+The private loopback IPC listener used by `child_process.fork()` and IPC-enabled
+spawns requires the same `run` permission as the child. It does not require a
+separate network grant.
 
 ```sh
 tuki --allow-run=/absolute/path/to/tool main.mjs
@@ -209,10 +258,22 @@ the resulting subprocess, native addon or native library can do with the host's 
 privileges. Do not grant them to untrusted code.
 
 [SQLite](/docs/storage) requires category-wide read and write permission, including
-for in-memory databases, and checks those grants during subsequent database
-operations. Enabling SQLite extension loading also requires category-wide FFI
-permission. [WASI](/docs/wasm) preopened directories require category-wide read
-and write permission.
+for read-only and in-memory databases. SQL can access other files through statements
+such as `ATTACH` and `VACUUM INTO`, so a grant for just the database file is not
+sufficient. Both the initial constructor and a later `DatabaseSync.open()` check
+the policy. Executing SQL, preparing statements, executing prepared statements and
+advancing iterators also check the live policy. Enabling SQLite extension loading
+requires category-wide FFI permission. Closing databases, statements and iterators
+remains possible after revocation.
+
+[WASI](/docs/wasm) preopened directories require category-wide read and write
+permission. Path operations and directory listings check both grants again, and
+return the WASI error `ENOTCAPABLE` if either has been revoked. WASI can use
+already-open file descriptors without obtaining broader access than they were
+opened with. Standard streams remain available for their normal I/O; in restricted
+mode, supplying a descriptor as WASI stdio does not grant directory traversal or
+additional file metadata rights. Sending a host signal using `proc_raise` requires
+`sys:kill` (CLI: `--allow-sys=kill`).
 
 ## Runtime prompts
 
@@ -257,7 +318,8 @@ to keep a project's policy alongside its runtime options.
             "deny": ["./data/private"],
         },
         "write": ["./output"],
-        "net": ["api.example.com:443"],
+        "netConnect": ["api.example.com:443"],
+        "netListen": ["localhost:3000"],
         "env": ["APP_MODE"],
         "run": false,
         "ffi": false,
@@ -316,14 +378,16 @@ if (status.state === 'granted' && !status.partial) {
 Every method takes a permission descriptor. Omitting the resource queries or requests
 the entire category, not just one of its resources.
 
-| Descriptor name                            | Resource property | Example                                              |
-| ------------------------------------------ | ----------------- | ---------------------------------------------------- |
-| `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                   |
-| `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`            |
-| `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`              |
-| `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }` |
-| `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                  |
-| `worker`, `inspector`                      | None              | `{ name: 'worker' }`                                 |
+| Descriptor name                            | Resource property | Example                                                |
+| ------------------------------------------ | ----------------- | ------------------------------------------------------ |
+| `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                     |
+| `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`              |
+| `net-connect`                              | `host`            | `{ name: 'net-connect', host: 'api.example.com:443' }` |
+| `net-listen`                               | `host`            | `{ name: 'net-listen', host: ':3000' }`                |
+| `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`                |
+| `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }`   |
+| `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                    |
+| `worker`, `inspector`                      | None              | `{ name: 'worker' }`                                   |
 
 Resource values are strings. Relative paths are resolved against the process working
 directory when the descriptor is used. The runtime module is available in the standard
@@ -405,16 +469,18 @@ if (process.permission?.has('fs.read', './data')) {
 that subsequent requests cannot restore. Neither method closes previously acquired
 handles. The object is absent when permissions are disabled.
 
-| Node scope  | Tuki category |
-| ----------- | ------------- |
-| `fs.read`   | `read`        |
-| `fs.write`  | `write`       |
-| `child`     | `run`         |
-| `worker`    | `worker`      |
-| `addons`    | `addons`      |
-| `ffi`       | `ffi`         |
-| `net`       | `net`         |
-| `inspector` | `inspector`   |
+| Node scope    | Tuki category |
+| ------------- | ------------- |
+| `fs.read`     | `read`        |
+| `fs.write`    | `write`       |
+| `child`       | `run`         |
+| `worker`      | `worker`      |
+| `addons`      | `addons`      |
+| `ffi`         | `ffi`         |
+| `net`         | `net`         |
+| `net-connect` | `net-connect` |
+| `net-listen`  | `net-listen`  |
+| `inspector`   | `inspector`   |
 
 Use `tuki:runtime` for environment and system permissions, status inspection and
 interactive requests. Tuki's opt-in policy and prompt semantics differ from Node's
@@ -432,7 +498,8 @@ const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
     unstable_permissions: {
         read: ['./data'],
         write: false,
-        net: false,
+        'net-connect': false,
+        'net-listen': ['localhost:3000'],
     },
 });
 ```
@@ -559,7 +626,8 @@ fn read_and_write_allowed() -> bool {
 ```
 
 Use a bare category for category-wide checks, a named string argument for a scoped
-check, or `net(host, port)` for a hostname and port check. Multiple checks are required
+check, or `net_connect(host, port)` and `net_listen(host, port)` for directional
+checks. `net(host, port)` checks both directions. Multiple checks are required
 together.
 
 For operations whose permissions depend on their arguments or state, inject the host's
@@ -595,6 +663,9 @@ hardened isolation boundary for hostile scripts or dependencies.
   streams, watches, socket connections and native handles, are not automatically closed
   by revocation or permanent denial. Filesystem descriptor metadata operations use
   the rights granted when opening the descriptor or a current category-wide grant.
+  FFI calls, SQLite operations and WASI path operations have the additional live
+  checks described above. Native code that already ran or addon callbacks that
+  were already loaded cannot be revoked or isolated using these checks.
 - Filesystem checks coordinate permission-aware Tuki operations. External filesystem
   mutations and symlink races are outside that protection. Network rules are not an
   IP firewall and do not guard against DNS rebinding.

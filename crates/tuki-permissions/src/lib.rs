@@ -19,6 +19,8 @@ pub enum PermissionKind {
     Read,
     Write,
     Net,
+    NetConnect,
+    NetListen,
     Env,
     Run,
     Sys,
@@ -30,10 +32,12 @@ pub enum PermissionKind {
 }
 
 impl PermissionKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Read,
         Self::Write,
         Self::Net,
+        Self::NetConnect,
+        Self::NetListen,
         Self::Env,
         Self::Run,
         Self::Sys,
@@ -49,6 +53,8 @@ impl PermissionKind {
             Self::Read => "read",
             Self::Write => "write",
             Self::Net => "net",
+            Self::NetConnect => "net-connect",
+            Self::NetListen => "net-listen",
             Self::Env => "env",
             Self::Run => "run",
             Self::Sys => "sys",
@@ -182,7 +188,7 @@ impl PermissionDescriptor {
                     entry,
                 }
             }
-            Net => parse_net(resource)?,
+            Net | NetConnect | NetListen => parse_net(resource)?,
             Env => Resource::Name(if cfg!(windows) {
                 resource.to_uppercase()
             } else {
@@ -218,6 +224,19 @@ impl PermissionDescriptor {
         }
     }
 
+    fn directions(&self) -> Vec<Self> {
+        if self.kind == PermissionKind::Net {
+            [PermissionKind::NetConnect, PermissionKind::NetListen]
+                .map(|kind| Self {
+                    kind,
+                    resource: self.resource.clone(),
+                })
+                .to_vec()
+        } else {
+            vec![self.clone()]
+        }
+    }
+
     /// True when this rule covers the requested resource. File rules allow
     /// descendants, not arbitrary string prefixes. Deny rules also match the
     /// lexical path and canonical entry so that an explicitly denied symlink
@@ -249,13 +268,48 @@ impl PermissionDescriptor {
             (
                 Some(Resource::Net { host: a, port: ap }),
                 Some(Resource::Net { host: b, port: bp }),
-            ) => a == b && (ap.is_none() || ap == bp),
+            ) => (a.is_empty() || a == b) && (ap.is_none() || ap == bp),
             (Some(Resource::Name(a)), Some(Resource::Name(b))) => a == b,
             _ => false,
         }
     }
 
+    fn intersects_denial(&self, request: &Self) -> bool {
+        if self.kind == PermissionKind::NetListen
+            && request.kind == self.kind
+            && let Some(Resource::Net { host, port }) = &request.resource
+        {
+            // A wildcard bind exposes all interfaces (including IPv4 on
+            // dual-stack IPv6 sockets). Port zero may choose any port.
+            let scope = Self {
+                kind: request.kind,
+                resource: Some(Resource::Net {
+                    host: if is_wildcard(host) {
+                        String::new()
+                    } else {
+                        host.clone()
+                    },
+                    port: if *port == Some(0) { None } else { *port },
+                }),
+            };
+            return self.overlaps(&scope);
+        }
+        self.overlaps(request)
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        if let (
+            Some(Resource::Net { host: a, port: ap }),
+            Some(Resource::Net { host: b, port: bp }),
+        ) = (&self.resource, &other.resource)
+        {
+            let hosts_overlap = a == b || a.is_empty() || b.is_empty();
+            let ports_overlap = ap.is_none() || bp.is_none() || ap == bp;
+            return hosts_overlap && ports_overlap;
+        }
         self.covers(other, true) || other.covers(self, true)
     }
 }
@@ -384,7 +438,10 @@ fn resolve_entry(path: &Path) -> io::Result<PathBuf> {
     let entry = resolve_path(parent)?.join(name);
     #[cfg(windows)]
     {
-        match canonicalize_entry(path) {
+        // Strip terminal separators/dots that could follow a reparse point.
+        // Keep the original parent namespace so Win32 name normalization
+        // matches the actual operation (including non-verbatim paths).
+        match canonicalize_entry(&parent.join(name)) {
             Ok(path) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -451,6 +508,10 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn is_wildcard(host: &str) -> bool {
+    host == "0.0.0.0" || host == "::"
+}
+
 fn parse_net(text: &str) -> io::Result<Resource> {
     // IPv6 without a port is accepted; bracket it when specifying a port.
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
@@ -478,15 +539,16 @@ fn parse_net(text: &str) -> io::Result<Resource> {
         (text, None)
     };
     let host = host.trim_end_matches('.');
-    if host.is_empty()
+    if (host.is_empty() && (!text.starts_with(':') || port.is_none()))
         || host.contains(['/', '\\', '@', '?', '#', '*'])
         || host.chars().any(char::is_whitespace)
     {
         return Err(invalid("Invalid network host"));
     }
-    let host = host
-        .parse::<std::net::IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string());
+    let host = host.parse::<std::net::IpAddr>().map_or_else(
+        |_| host.to_ascii_lowercase(),
+        |ip| ip.to_canonical().to_string(),
+    );
     let port = port
         .map(|port| {
             port.parse::<u16>()
@@ -623,7 +685,10 @@ impl PermissionsContainer {
         if policy.deny.iter().any(|rule| rule.covers(descriptor, true)) {
             return PermissionStatus::new(Denied, false);
         }
-        let partial = policy.deny.iter().any(|rule| descriptor.overlaps(rule));
+        let partial = policy
+            .deny
+            .iter()
+            .any(|rule| rule.intersects_denial(descriptor));
         if policy
             .allow
             .iter()
@@ -637,10 +702,51 @@ impl PermissionsContainer {
         }
     }
 
+    /// Test whether a resolved address intersects an explicit denial, without
+    /// requiring an additional grant for an address resolved from an allowed host.
+    pub fn explicitly_denies(&self, descriptor: &PermissionDescriptor) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        if descriptor.kind == PermissionKind::Net {
+            return descriptor
+                .directions()
+                .iter()
+                .any(|d| self.explicitly_denies(d));
+        }
+        self.lock()
+            .deny
+            .iter()
+            .any(|rule| rule.intersects_denial(descriptor))
+            || self
+                .inner
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.explicitly_denies(descriptor))
+    }
+
     /// A query never prompts or mutates the policy.
     pub fn query(&self, descriptor: &PermissionDescriptor) -> PermissionStatus {
         if !self.is_enabled() {
             return PermissionStatus::new(PermissionState::Granted, false);
+        }
+        if descriptor.kind == PermissionKind::Net {
+            let directions = descriptor.directions();
+            let connect = self.query(&directions[0]);
+            let listen = self.query(&directions[1]);
+            let state = if connect.state == listen.state {
+                connect.state
+            } else if connect.state == PermissionState::Prompt
+                || listen.state == PermissionState::Prompt
+            {
+                PermissionState::Prompt
+            } else {
+                PermissionState::Denied
+            };
+            return PermissionStatus::new(
+                state,
+                connect.partial || listen.partial || connect.state != listen.state,
+            );
         }
         let local = self.status(&self.lock(), descriptor);
         let Some(parent) = &self.inner.parent else {
@@ -684,13 +790,34 @@ impl PermissionsContainer {
         descriptor: &PermissionDescriptor,
         context: impl FnOnce() -> (Option<String>, Vec<PermissionFrame>),
     ) -> PermissionStatus {
+        if descriptor.kind == PermissionKind::Net {
+            let mut context = Some(context);
+            let mut origin = None;
+            for direction in descriptor.directions() {
+                self.request_single(&direction, || {
+                    if let Some(context) = context.take() {
+                        origin = Some(context());
+                    }
+                    origin.clone().unwrap_or_default()
+                });
+            }
+            return self.query(descriptor);
+        }
+        self.request_single(descriptor, context)
+    }
+
+    fn request_single(
+        &self,
+        descriptor: &PermissionDescriptor,
+        context: impl FnOnce() -> (Option<String>, Vec<PermissionFrame>),
+    ) -> PermissionStatus {
         let status = self.query(descriptor);
         if status.state != PermissionState::Prompt {
             return status;
         }
 
         if let Some(parent) = &self.inner.parent {
-            parent.request(descriptor, context);
+            parent.request_single(descriptor, context);
             return self.query(descriptor);
         }
         let Some(prompter) = &self.inner.prompter else {
@@ -757,8 +884,14 @@ impl PermissionsContainer {
     pub fn drop_permission(&self, descriptor: &PermissionDescriptor) {
         if self.is_enabled() {
             let mut policy = self.lock();
-            if !policy.deny.iter().any(|rule| rule.covers(descriptor, true)) {
-                policy.deny.push(descriptor.clone());
+            for descriptor in descriptor.directions() {
+                if !policy
+                    .deny
+                    .iter()
+                    .any(|rule| rule.covers(&descriptor, true))
+                {
+                    policy.deny.push(descriptor);
+                }
             }
         }
     }
@@ -768,7 +901,10 @@ impl PermissionsContainer {
     pub fn revoke(&self, descriptor: &PermissionDescriptor) -> PermissionStatus {
         let mut policy = self.lock();
         policy.revision = policy.revision.wrapping_add(1);
-        policy.allow.retain(|rule| !rule.overlaps(descriptor));
+        let directions = descriptor.directions();
+        policy
+            .allow
+            .retain(|rule| !directions.iter().any(|d| rule.overlaps(d)));
         drop(policy);
         self.query(descriptor)
     }
@@ -782,26 +918,32 @@ pub struct PermissionsBuilder {
 
 impl PermissionsBuilder {
     pub fn allow(mut self, descriptor: PermissionDescriptor) -> Self {
-        self.policy.allow.push(descriptor);
+        self.policy.allow.extend(descriptor.directions());
         self
     }
 
     pub fn deny(mut self, descriptor: PermissionDescriptor) -> Self {
-        self.policy.deny.push(descriptor);
+        self.policy.deny.extend(descriptor.directions());
         self
     }
 
     pub fn allow_all(mut self) -> Self {
-        self.policy
-            .allow
-            .extend(PermissionKind::ALL.map(PermissionDescriptor::category));
+        self.policy.allow.extend(
+            PermissionKind::ALL
+                .into_iter()
+                .filter(|kind| *kind != PermissionKind::Net)
+                .map(PermissionDescriptor::category),
+        );
         self
     }
 
     pub fn deny_all(mut self) -> Self {
-        self.policy
-            .deny
-            .extend(PermissionKind::ALL.map(PermissionDescriptor::category));
+        self.policy.deny.extend(
+            PermissionKind::ALL
+                .into_iter()
+                .filter(|kind| *kind != PermissionKind::Net)
+                .map(PermissionDescriptor::category),
+        );
         self
     }
 
@@ -1255,5 +1397,155 @@ mod tests {
         );
         let outside = PermissionDescriptor::new(PermissionKind::Read, "data/../file");
         assert!(outside.is_err() || !permissions.query(&outside.unwrap()).granted());
+    }
+}
+
+#[cfg(test)]
+mod directional_network_tests {
+    use super::*;
+
+    fn net(kind: PermissionKind, resource: &str) -> PermissionDescriptor {
+        PermissionDescriptor::new(kind, resource).unwrap()
+    }
+
+    #[test]
+    fn umbrella_expands_and_revocation_preserves_the_other_direction() {
+        use PermissionKind::*;
+        let both = net(Net, ":443");
+        let connect = net(NetConnect, "example.com:443");
+        let listen = net(NetListen, "example.com:443");
+        let policy = PermissionsContainer::builder().allow(both.clone()).build();
+        assert!(policy.query(&connect).granted());
+        assert!(policy.query(&listen).granted());
+        assert!(policy.query(&both).granted());
+        policy.revoke(&connect);
+        assert!(!policy.query(&connect).granted());
+        assert!(policy.query(&listen).granted());
+        assert!(!policy.query(&both).granted());
+        policy.drop_permission(&both);
+        assert!(!policy.query(&listen).granted());
+    }
+
+    #[test]
+    fn directional_denials_override_aggregate_grants_and_inheritance() {
+        use PermissionKind::*;
+        let listen = net(NetListen, ":3000");
+        let connect = net(NetConnect, "localhost:3000");
+        let both = net(Net, "localhost:3000");
+        let parent = PermissionsContainer::builder()
+            .allow_all()
+            .deny(listen)
+            .build();
+        assert!(parent.query(&connect).granted());
+        assert!(!parent.query(&both).granted());
+        let child = parent.inherit();
+        assert!(child.query(&connect).granted());
+        assert!(!child.query(&both).granted());
+        assert!(
+            PermissionsContainer::builder()
+                .allow(both.clone())
+                .build_child(&parent)
+                .is_err()
+        );
+        parent.drop_permission(&connect);
+        assert!(!child.query(&connect).granted());
+    }
+
+    #[test]
+    fn independently_scoped_ports_and_wildcards() {
+        use PermissionKind::*;
+        let policy = PermissionsContainer::builder()
+            .allow(net(NetListen, ":3000"))
+            .allow(net(NetConnect, "localhost"))
+            .deny(net(NetListen, "127.0.0.1:3000"))
+            .build();
+        assert!(policy.query(&net(NetListen, "localhost:3000")).granted());
+        assert!(!policy.query(&net(NetListen, "127.0.0.1:3000")).granted());
+        assert!(!policy.query(&net(NetListen, "0.0.0.0:3000")).granted());
+        assert!(!policy.query(&net(NetListen, "[::]:3000")).granted());
+        assert!(!policy.query(&net(NetListen, ":3000")).granted());
+        assert!(policy.query(&net(NetConnect, "LOCALHOST.:3000")).granted());
+        assert!(!policy.query(&net(NetConnect, "127.0.0.1:3000")).granted());
+        assert!(!policy.query(&net(NetListen, "localhost:3001")).granted());
+        assert!(policy.explicitly_denies(&net(NetListen, "[::ffff:127.0.0.1]:3000")));
+    }
+
+    #[test]
+    fn ephemeral_listen_denies_and_exact_wildcard_rules() {
+        use PermissionKind::*;
+        let policy = PermissionsContainer::builder()
+            .allow_all()
+            .deny(net(NetListen, "127.0.0.1:3000"))
+            .deny(net(NetListen, "0.0.0.0:4000"))
+            .build();
+        assert!(!policy.query(&net(NetListen, "127.0.0.1:0")).granted());
+        assert!(!policy.query(&net(NetListen, "0.0.0.0:0")).granted());
+        assert!(policy.query(&net(NetListen, "127.0.0.1:4000")).granted());
+        assert!(policy.query(&net(NetListen, "[::1]:0")).granted());
+        let policy = PermissionsContainer::builder()
+            .allow(net(NetListen, "localhost:3000"))
+            .build();
+        assert!(!policy.query(&net(NetListen, "0.0.0.0:3000")).granted());
+        assert!(!policy.query(&net(NetListen, "[::]:3000")).granted());
+    }
+
+    #[test]
+    fn resource_validation_and_port_only_roundtrip() {
+        use PermissionKind::*;
+        for kind in [Net, NetConnect, NetListen] {
+            assert_eq!(net(kind, ":3000").resource().as_deref(), Some(":3000"));
+            assert_eq!(
+                net(kind, "[0:0:0:0:0:0:0:1]:0").resource().as_deref(),
+                Some("[::1]:0")
+            );
+            for invalid in [
+                "",
+                ":",
+                ":65536",
+                "localhost:",
+                "http://localhost:80",
+                "[::1]:x",
+                "*:80",
+            ] {
+                assert!(
+                    PermissionDescriptor::new(kind, invalid).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_request_prompts_for_each_direction_and_captures_origin_once() {
+        struct NetworkPrompt;
+        impl PermissionPrompter for NetworkPrompt {
+            fn prompt(&self, request: &PermissionRequest) -> PermissionDecision {
+                assert_eq!(request.api_name.as_deref(), Some("test"));
+                match request.descriptor.kind() {
+                    PermissionKind::NetConnect => PermissionDecision::Allow,
+                    PermissionKind::NetListen => PermissionDecision::Deny,
+                    _ => panic!("unexpected category"),
+                }
+            }
+        }
+        let policy = PermissionsContainer::builder()
+            .prompter(NetworkPrompt)
+            .build();
+        let both = net(PermissionKind::Net, ":443");
+        assert!(
+            !policy
+                .request(&both, || (Some("test".into()), vec![]))
+                .granted()
+        );
+        assert!(
+            policy
+                .query(&net(PermissionKind::NetConnect, "localhost:443"))
+                .granted()
+        );
+        assert!(
+            !policy
+                .query(&net(PermissionKind::NetListen, "localhost:443"))
+                .granted()
+        );
     }
 }

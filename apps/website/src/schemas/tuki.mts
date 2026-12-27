@@ -88,6 +88,8 @@ const permissions = z.strictObject({
     read: rule.optional(),
     write: rule.optional(),
     net: rule.optional(),
+    netConnect: rule.optional(),
+    netListen: rule.optional(),
     env: rule.optional(),
     run: rule.optional(),
     sys: rule.optional(),
