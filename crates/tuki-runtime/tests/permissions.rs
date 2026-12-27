@@ -347,10 +347,12 @@ async fn listen_only_runtime_can_respond_but_cannot_fetch() {
         const status = Tuki.permissions.querySync({{ name: 'net', host: '127.0.0.1:{port}' }});
         assert(status.state !== 'granted' || status.partial);
         let denied = false;
-        try {{ await fetch('http://127.0.0.1:1'); }} catch {{ denied = true; }}
+        try {{ await fetch('http://127.0.0.1:1'); }}
+        catch (error) {{ denied = error.cause?.code === 'ERR_ACCESS_DENIED'; }}
         assert(denied, 'listen-only fetch succeeded');
         denied = false;
-        try {{ await lookup('localhost'); }} catch {{ denied = true; }}
+        try {{ await lookup('localhost'); }}
+        catch (error) {{ denied = error.code === 'ERR_ACCESS_DENIED'; }}
         assert(denied, 'listen-only DNS lookup succeeded');
         denied = false;
         try {{ new WebSocket('ws://127.0.0.1:1'); }}
@@ -404,5 +406,67 @@ async fn implicit_udp_client_receives_only_contacted_peers() {
             equal(await reply, 'reply');
         }} finally {{ socket.close(); }}
     "#)).await.unwrap();
+    host.await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn fetch_redirect_does_not_expand_outbound_grant() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let source = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let destination = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let source_port = source.local_addr().unwrap().port();
+    let destination_port = destination.local_addr().unwrap().port();
+    let host = tokio::spawn(async move {
+        let (mut socket, _) = source.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket.write_all(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{destination_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).as_bytes()).await.unwrap();
+        drop(socket);
+        // If the redirect bypasses the policy, answer so the script fails rather than hangs.
+        if let Ok(Ok((mut socket, _))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), destination.accept()).await
+        {
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            panic!("redirect reached the denied destination");
+        }
+    });
+    let policy = PermissionsContainer::builder()
+        .allow(
+            PermissionDescriptor::new(
+                PermissionKind::NetConnect,
+                &format!("127.0.0.1:{source_port}"),
+            )
+            .unwrap(),
+        )
+        .deny(
+            PermissionDescriptor::new(PermissionKind::NetConnect, &format!(":{destination_port}"))
+                .unwrap(),
+        )
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new()
+        .run_entry(
+            &mut runtime,
+            "entry.mjs",
+            &format!(
+                r#"
+        let denied = false;
+        try {{ await fetch('http://127.0.0.1:{source_port}'); }}
+        catch (error) {{ denied = String(error.cause).includes('net-connect'); }}
+        assert(denied, 'redirect did not report network denial');
+    "#
+            ),
+        )
+        .await
+        .unwrap();
     host.await.unwrap();
 }
