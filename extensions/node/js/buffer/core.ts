@@ -667,7 +667,7 @@ function bindingFill(buffer, value, offset, end, encoding) {
     } else if (typeof value === 'string') {
         pattern = encodeString(value, normalizeEncoding(encoding));
     } else {
-        TypedArrayFill(buffer, (Number(value) >>> 0) & 255, offset, end);
+        TypedArrayFill(buffer, (+value >>> 0) & 255, offset, end);
 
         return 0;
     }
