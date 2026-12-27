@@ -1136,6 +1136,7 @@ function initWritable(stream, options) {
         defaultEncoding: encodingName(options.defaultEncoding),
     };
     if (typeof options.write === 'function') stream._write = options.write;
+    if (typeof options.writev === 'function') stream._writev = options.writev;
     if (typeof options.final === 'function') stream._final = options.final;
 }
 function finishWritable(stream) {
@@ -1182,6 +1183,39 @@ function finishWritable(stream) {
         callback(error);
     }
 }
+// A vector write occupies one active write slot. Retain each individual callback
+// independently of the public chunks array, which user code is free to change.
+function writeBatch(s) {
+    const items = s.queue;
+    s.queue = [];
+    const chunks = [];
+    let length = 0;
+    let allBuffers = !s.objectMode;
+    for (let index = 0; index < items.length; index++) {
+        const item = items[index];
+        length += item.length;
+        if (item.encoding !== 'buffer') allBuffers = false;
+        ArrayPrototypePush(chunks, {
+            chunk: item.chunk,
+            encoding: item.encoding,
+            callback: item.callback,
+        });
+    }
+    ObjectDefineProperty(chunks, 'allBuffers', {
+        value: allBuffers,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+    });
+    return {
+        chunks,
+        length,
+        done: false,
+        callback(error) {
+            for (let index = 0; index < items.length; index++) items[index].callback(error);
+        },
+    };
+}
 // Starts queued writes. `first` is a write that has not been queued because the queue
 // was empty, which saves queueing it only to take it out again.
 function writeNext(stream, deferFinal = false, first?) {
@@ -1203,9 +1237,15 @@ function writeNext(stream, deferFinal = false, first?) {
         let next = first;
 
         while (!stream.destroyed && !s.active && !s.corked) {
+            let writeVector = false;
             if (next === undefined) {
                 if (s.queue.length === 0) break;
-                next = ArrayPrototypeShift(s.queue);
+                if (s.queue.length > 1 && typeof stream._writev === 'function') {
+                    next = writeBatch(s);
+                    writeVector = true;
+                } else {
+                    next = ArrayPrototypeShift(s.queue);
+                }
             }
 
             const item = next;
@@ -1251,7 +1291,8 @@ function writeNext(stream, deferFinal = false, first?) {
             };
 
             // Like Node's doWrite(), a synchronous throw propagates to the write() caller.
-            stream._write(item.chunk, item.encoding, done);
+            if (writeVector) stream._writev(item.chunks, done);
+            else stream._write(item.chunk, item.encoding, done);
             synchronous = false;
             if (stream.errored) break;
         }
@@ -1269,8 +1310,14 @@ class WritableImpl extends StreamImpl {
         super(options);
         initWritable(this, options);
     }
-    _write(_chunk, _encoding, callback) {
-        callback(streamError('ERR_METHOD_NOT_IMPLEMENTED', '_write() is not implemented'));
+    declare _writev: ((chunks: any[], callback: (error?: any) => void) => void) | null;
+
+    _write(chunk, encoding, callback) {
+        if (typeof this._writev === 'function') {
+            this._writev([{ chunk, encoding }], callback);
+        } else {
+            callback(streamError('ERR_METHOD_NOT_IMPLEMENTED', '_write() is not implemented'));
+        }
     }
     _final(callback) {
         callback();
@@ -1315,7 +1362,7 @@ class WritableImpl extends StreamImpl {
         const s = this._writableState;
         if (typeof encoding === 'function') {
             callback = encoding;
-            encoding = undefined;
+            encoding = null;
         }
         callback = callbackOf(callback);
         if (chunk === null) throw nullValuesError();
@@ -1328,8 +1375,8 @@ class WritableImpl extends StreamImpl {
             if (!this.destroyed) this.destroy(error);
             return false;
         }
-        encoding ??= s.defaultEncoding;
         if (!s.objectMode) {
+            encoding ??= s.defaultEncoding;
             if (typeof chunk !== 'string' || s.decodeStrings) {
                 chunk = bytes(chunk, encoding);
                 encoding = 'buffer';
@@ -1357,7 +1404,7 @@ class WritableImpl extends StreamImpl {
             chunk = undefined;
         } else if (typeof encoding === 'function') {
             callback = encoding;
-            encoding = undefined;
+            encoding = null;
         }
         if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
         if (callback !== undefined) {
@@ -1435,6 +1482,14 @@ class WritableImpl extends StreamImpl {
         });
     }
 }
+
+// Node exposes a nullable, enumerable hook on Writable.prototype.
+ObjectDefineProperty(WritableImpl.prototype, '_writev', {
+    value: null,
+    writable: true,
+    configurable: true,
+    enumerable: true,
+});
 
 function webWriterOptions(stream: WritableStream) {
     const writer = acquireWriter(stream);
