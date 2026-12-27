@@ -248,7 +248,7 @@ pub fn process_permission_drop(
     let container = current(ctx)?;
     for kind in node_scope(&scope) {
         let descriptor = match resource.0.as_deref() {
-            Some(resource) => PermissionDescriptor::new(*kind, resource)?,
+            Some(resource) => PermissionDescriptor::new_denial(*kind, resource)?,
             None => PermissionDescriptor::category(*kind),
         };
         container.drop_permission(&descriptor);

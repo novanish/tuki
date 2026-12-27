@@ -71,10 +71,25 @@ impl PermissionKind {
     }
 }
 
+/// Whether a filesystem operation follows the final symlink or works on its
+/// directory entry. Both modes resolve intermediate symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathAccess {
+    Follow,
+    Entry,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Resource {
-    Path { lexical: PathBuf, resolved: PathBuf },
-    Net { host: String, port: Option<u16> },
+    Path {
+        lexical: PathBuf,
+        resolved: PathBuf,
+        entry: PathBuf,
+    },
+    Net {
+        host: String,
+        port: Option<u16>,
+    },
     Name(String),
 }
 
@@ -95,17 +110,54 @@ impl PermissionDescriptor {
     }
 
     pub fn new(kind: PermissionKind, resource: &str) -> io::Result<Self> {
-        Self::new_with_base(kind, resource, None)
+        Self::new_with_base(kind, resource, None, PathAccess::Follow)
     }
 
     pub fn new_at(kind: PermissionKind, resource: &str, base: &Path) -> io::Result<Self> {
-        Self::new_with_base(kind, resource, Some(base))
+        Self::new_with_base(kind, resource, Some(base), PathAccess::Follow)
+    }
+
+    /// Construct a descriptor for a specific filesystem access mode.
+    pub fn new_path(kind: PermissionKind, resource: &str, access: PathAccess) -> io::Result<Self> {
+        Self::new_with_base(kind, resource, None, access)
+    }
+
+    /// Deny a path even if the final entry is a dangling or looping symlink.
+    /// Normal following descriptors still fail closed on unresolvable links.
+    pub fn new_denial_at(kind: PermissionKind, resource: &str, base: &Path) -> io::Result<Self> {
+        Self::new_denial_with_base(kind, resource, Some(base))
+    }
+
+    pub fn new_denial(kind: PermissionKind, resource: &str) -> io::Result<Self> {
+        Self::new_denial_with_base(kind, resource, None)
+    }
+
+    fn new_denial_with_base(
+        kind: PermissionKind,
+        resource: &str,
+        base: Option<&Path>,
+    ) -> io::Result<Self> {
+        Self::new_with_base(kind, resource, base, PathAccess::Follow).or_else(|error| {
+            if !matches!(kind, PermissionKind::Read | PermissionKind::Write) {
+                return Err(error);
+            }
+            let descriptor = Self::new_with_base(kind, resource, base, PathAccess::Entry)?;
+            if let Some(Resource::Path { entry, .. }) = &descriptor.resource
+                && entry
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_symlink())
+            {
+                return Ok(descriptor);
+            }
+            Err(error)
+        })
     }
 
     fn new_with_base(
         kind: PermissionKind,
         resource: &str,
         base: Option<&Path>,
+        access: PathAccess,
     ) -> io::Result<Self> {
         use PermissionKind::*;
         if resource.is_empty() || resource.contains('\0') {
@@ -125,9 +177,15 @@ impl PermissionDescriptor {
                 if !path.is_absolute() {
                     return Err(invalid("Permission base must be an absolute path"));
                 }
+                let entry = resolve_entry(&path)?;
+                let resolved = match access {
+                    PathAccess::Follow => resolve_path(&path)?,
+                    PathAccess::Entry => entry.clone(),
+                };
                 Resource::Path {
                     lexical: normalize(&path),
-                    resolved: resolve_path(&path)?,
+                    resolved,
+                    entry,
                 }
             }
             Net | NetConnect | NetListen => parse_net(resource)?,
@@ -181,7 +239,8 @@ impl PermissionDescriptor {
 
     /// True when this rule covers the requested resource. File rules allow
     /// descendants, not arbitrary string prefixes. Deny rules also match the
-    /// lexical path so that an explicitly denied symlink remains denied.
+    /// lexical path and canonical entry so that an explicitly denied symlink
+    /// remains denied even when reached through a different parent alias.
     fn covers(&self, other: &Self, deny: bool) -> bool {
         if self.kind != other.kind {
             return false;
@@ -192,12 +251,20 @@ impl PermissionDescriptor {
                 Some(Resource::Path {
                     lexical: a,
                     resolved: ar,
+                    entry: ae,
                 }),
                 Some(Resource::Path {
                     lexical: b,
                     resolved: br,
+                    entry: be,
                 }),
-            ) => br.starts_with(ar) || (deny && b.starts_with(a)),
+            ) => {
+                br.starts_with(ar)
+                    || (deny
+                        && (deny_path_prefix(br, ar)
+                            || deny_path_prefix(b, a)
+                            || deny_path_prefix(be, ae)))
+            }
             (
                 Some(Resource::Net { host: a, port: ap }),
                 Some(Resource::Net { host: b, port: bp }),
@@ -283,6 +350,140 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+// On Windows existing paths are normalized by the filesystem, but a rule
+// can name an entry before it exists. Do not let alternate casing bypass a
+// denial. This deliberately does not broaden grants on case-sensitive volumes.
+#[cfg(windows)]
+fn deny_path_prefix(path: &Path, prefix: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::CompareStringOrdinal;
+
+    let mut components = path.components();
+    prefix.components().all(|expected| {
+        let Some(actual) = components.next() else {
+            return false;
+        };
+        let left: Vec<u16> = actual.as_os_str().encode_wide().collect();
+        let right: Vec<u16> = expected.as_os_str().encode_wide().collect();
+        // SAFETY: both buffers are valid for their supplied lengths.
+        unsafe {
+            CompareStringOrdinal(
+                left.as_ptr(),
+                left.len() as i32,
+                right.as_ptr(),
+                right.len() as i32,
+                1,
+            ) == 2
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn deny_path_prefix(path: &Path, prefix: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    if path.starts_with(prefix) {
+        return true;
+    }
+    let mut components = path.components();
+    if prefix.components().all(|expected| {
+        components.next().is_some_and(|actual| {
+            actual.as_os_str().to_string_lossy().to_lowercase()
+                == expected.as_os_str().to_string_lossy().to_lowercase()
+        })
+    }) {
+        // Deny alternate case spellings even if the entry does not exist yet.
+        return true;
+    }
+    // macOS volumes may also treat canonically equivalent Unicode names as
+    // identical. For existing entries let the filesystem resolve the aliases,
+    // without following the final symlink. Never use this to broaden grants.
+    let count = prefix.components().count();
+    path.ancestors()
+        .find(|candidate| candidate.components().count() == count)
+        .is_some_and(|candidate| {
+            matches!(
+                (candidate.symlink_metadata(), prefix.symlink_metadata()),
+                (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino()
+            )
+        })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn deny_path_prefix(path: &Path, prefix: &Path) -> bool {
+    path.starts_with(prefix)
+}
+
+/// A trailing slash or dot can cause an otherwise non-following syscall to
+/// traverse a symlink. Such operations must authorize both identities.
+pub fn entry_may_follow(path: &str) -> bool {
+    #[cfg(windows)]
+    let separator = |c| c == '/' || c == '\\';
+    #[cfg(not(windows))]
+    let separator = |c| c == '/';
+    path.ends_with(separator)
+        || path
+            .strip_suffix('.')
+            .is_some_and(|prefix| prefix.ends_with(separator))
+}
+
+// Resolve the containing directory, not the target of the final symlink.
+// A missing final entry can still be created if its containing path is allowed.
+fn resolve_entry(path: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return resolve_path(path);
+    };
+    let entry = resolve_path(parent)?.join(name);
+    #[cfg(windows)]
+    {
+        // Strip terminal separators/dots that could follow a reparse point.
+        // Keep the original parent namespace so Win32 name normalization
+        // matches the actual operation (including non-verbatim paths).
+        match canonicalize_entry(&parent.join(name)) {
+            Ok(path) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(entry)
+}
+
+#[cfg(windows)]
+fn canonicalize_entry(path: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFinalPathNameByHandleW,
+    };
+
+    // Opening the reparse point itself preserves the link identity, including
+    // the actual filename (rather than an alternate case or short name).
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut buffer = vec![0u16; 256];
+    loop {
+        // SAFETY: the file and writable buffer remain live during the call.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < buffer.len() {
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(
+                &buffer[..length],
+            )));
+        }
+        buffer.resize(length + 1, 0);
+    }
 }
 
 // Resolve existing symlinks before matching a permission. For a new file, use
@@ -987,6 +1188,149 @@ mod tests {
             .deny(denied)
             .build();
         assert!(!policy.query(&alias).granted());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_permissions_do_not_follow_final_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("tuki-permission-entry-{}", std::process::id()));
+        fs::create_dir_all(root.join("allowed")).unwrap();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        fs::write(root.join("allowed/file"), "allowed").unwrap();
+        fs::write(root.join("outside/file"), "outside").unwrap();
+        symlink("../allowed/file", root.join("outside/link")).unwrap();
+        symlink("../outside/file", root.join("allowed/link")).unwrap();
+        symlink("missing", root.join("allowed/dangling")).unwrap();
+        symlink("loop", root.join("allowed/loop")).unwrap();
+        symlink("outside", root.join("alias")).unwrap();
+        symlink("allowed", root.join("allowed-alias")).unwrap();
+
+        let desc = |path: &str, mode| {
+            PermissionDescriptor::new_path(
+                PermissionKind::Write,
+                root.join(path).to_str().unwrap(),
+                mode,
+            )
+        };
+        let policy = PermissionsContainer::builder()
+            .allow(desc("allowed", PathAccess::Follow).unwrap())
+            .build();
+        let granted = |path, mode| policy.query(&desc(path, mode).unwrap()).granted();
+        assert!(granted("outside/link", PathAccess::Follow));
+        assert!(!granted("outside/link", PathAccess::Entry));
+        assert!(granted("allowed/link", PathAccess::Entry));
+        assert!(!granted("allowed/link", PathAccess::Follow));
+        assert!(granted("allowed/dangling", PathAccess::Entry));
+        assert!(granted("allowed/loop", PathAccess::Entry));
+        assert!(desc("allowed/dangling", PathAccess::Follow).is_err());
+        assert!(desc("allowed/loop", PathAccess::Follow).is_err());
+        assert!(!granted("alias/link", PathAccess::Entry));
+        assert!(granted("allowed-alias/link", PathAccess::Entry));
+        assert!(granted("allowed-alias/new", PathAccess::Entry));
+
+        // Deny a symlink even when reached through a different parent alias.
+        let denied = PermissionsContainer::builder()
+            .allow_all()
+            .deny(desc("allowed/link", PathAccess::Follow).unwrap())
+            .deny(
+                PermissionDescriptor::new_denial_at(
+                    PermissionKind::Write,
+                    "allowed/dangling",
+                    &root,
+                )
+                .unwrap(),
+            )
+            .deny(
+                PermissionDescriptor::new_denial_at(PermissionKind::Write, "allowed/loop", &root)
+                    .unwrap(),
+            )
+            .build();
+        for path in [
+            "allowed-alias/link",
+            "allowed-alias/dangling",
+            "allowed-alias/loop",
+        ] {
+            assert!(
+                !denied
+                    .query(&desc(path, PathAccess::Entry).unwrap())
+                    .granted(),
+                "{path}"
+            );
+        }
+        assert!(
+            !denied
+                .query(&desc("allowed-alias/link", PathAccess::Follow).unwrap())
+                .granted()
+        );
+        assert!(
+            denied
+                .query(&desc("allowed/file", PathAccess::Entry).unwrap())
+                .granted()
+        );
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn entry_denials_match_case_aliases_of_new_files() {
+        let root =
+            std::env::temp_dir().join(format!("tuki-permission-entry-case-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let denied = PermissionDescriptor::new_at(PermissionKind::Write, "Secret", &root).unwrap();
+        let policy = PermissionsContainer::builder()
+            .allow_all()
+            .deny(denied)
+            .build();
+        std::fs::write(root.join("secret"), "secret").unwrap();
+        let entry = PermissionDescriptor::new_path(
+            PermissionKind::Write,
+            root.join("SECRET").to_str().unwrap(),
+            PathAccess::Entry,
+        )
+        .unwrap();
+        assert!(!policy.query(&entry).granted());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn entry_denials_match_existing_unicode_aliases() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = std::env::temp_dir().join(format!(
+            "tuki-permission-entry-unicode-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let original = root.join("caf\u{e9}");
+        let alias = root.join("cafe\u{301}");
+        symlink("missing", &original).unwrap();
+        let policy = PermissionsContainer::builder()
+            .allow_all()
+            .deny(
+                PermissionDescriptor::new_denial(PermissionKind::Write, original.to_str().unwrap())
+                    .unwrap(),
+            )
+            .build();
+        if alias.symlink_metadata().is_ok() {
+            let request = PermissionDescriptor::new_path(
+                PermissionKind::Write,
+                alias.to_str().unwrap(),
+                PathAccess::Entry,
+            )
+            .unwrap();
+            assert!(!policy.query(&request).granted());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     // Linux permits removing the current directory, so getcwd can fail while

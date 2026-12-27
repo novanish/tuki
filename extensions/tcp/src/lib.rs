@@ -1106,6 +1106,73 @@ fn tcp_keep_alive<'js>(
     Io(result.map(|_| true)).into_js(ctx)
 }
 
+// Path transports keep OS errors separate from policy denials, including
+// denials discovered after JavaScript has queued a connection or listener.
+struct PathIo<T>(io::Result<T>);
+
+impl<'js, T: IntoJs<'js>> IntoJs<'js> for PathIo<T> {
+    fn into_js(self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        if let Err(error) = &self.0
+            && let Some(denial) = tuki_core::permissions::path_denial(ctx, error)
+        {
+            return Err(denial);
+        }
+        Io(self.0).into_js(ctx)
+    }
+}
+
+fn recheck_path_network(policy: &tuki_core::permissions::PermissionsContainer) -> io::Result<()> {
+    use tuki_core::permissions::{PermissionDenied, PermissionDescriptor, PermissionKind};
+    if policy.allows_all(PermissionKind::Net) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            PermissionDenied(PermissionDescriptor::category(PermissionKind::Net)),
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_socket_path(path: String) -> Result<String> {
+    // Unlike absolute(), joining cwd retains terminal separators and "/.".
+    let path = if std::path::Path::new(&path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| Error::type_error("Invalid socket path"))
+}
+
+#[cfg(unix)]
+fn recheck_socket_path(
+    policy: &tuki_core::permissions::PermissionsContainer,
+    kind: tuki_core::permissions::PermissionKind,
+    path: &str,
+    mode: tuki_core::permissions::PathAccess,
+) -> io::Result<Option<tuki_core::permissions::PermissionDescriptor>> {
+    use tuki_core::permissions::{PermissionDenied, PermissionDescriptor};
+    if !policy.is_enabled() {
+        return Ok(None);
+    }
+    let denied = |descriptor| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            PermissionDenied(descriptor),
+        )
+    };
+    let descriptor = PermissionDescriptor::new_path(kind, path, mode)
+        .map_err(|_| denied(PermissionDescriptor::category(kind)))?;
+    if !policy.query(&descriptor).granted() {
+        return Err(denied(descriptor));
+    }
+    // Retain the entry even for category-wide grants: a caller may revoke
+    // them before close. Cleanup must still name the original entry.
+    Ok(Some(descriptor))
+}
+
 #[op(permissions(net))]
 fn tcp_bind_path<'js>(
     ctx: Ctx<'js>,
@@ -1114,44 +1181,48 @@ fn tcp_bind_path<'js>(
     readable_all: bool,
     writable_all: bool,
 ) -> Result<Promise<'js>> {
-    #[cfg(unix)]
     let policy = tuki_core::permissions::current(ctx)?;
     #[cfg(unix)]
     let path = if policy.is_enabled() {
-        std::path::absolute(path)?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| Error::type_error("Invalid socket path"))?
+        snapshot_socket_path(path)?
     } else {
         path
     };
     #[cfg(unix)]
-    tuki_core::permissions::check_resource(
+    tuki_core::permissions::check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
+        tuki_core::permissions::PathAccess::Entry,
         "net.listen",
     )?;
     ops::spawn(ctx, async move {
-        #[cfg(unix)]
-        let _gate = policy.is_enabled().then(|| {
-            tuki_core::permissions::PATH_GATE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-        });
-        #[cfg(unix)]
-        if !policy.allows_all(tuki_core::permissions::PermissionKind::Write) {
-            let descriptor = tuki_core::permissions::PermissionDescriptor::new(
+        let result = (|| {
+            #[cfg(unix)]
+            let _gate = policy.is_enabled().then(|| {
+                tuki_core::permissions::PATH_GATE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            recheck_path_network(&policy)?;
+            #[cfg(unix)]
+            let entry = recheck_socket_path(
+                &policy,
                 tuki_core::permissions::PermissionKind::Write,
                 &path,
+                tuki_core::permissions::PathAccess::Entry,
+            )?;
+            stream::bind_path(
+                &path,
+                backlog,
+                readable_all,
+                writable_all,
+                #[cfg(unix)]
+                entry,
             )
-            .map_err(|e| e.to_string())?;
-            if !policy.query(&descriptor).granted() {
-                return Err(format!("Requires {descriptor}"));
-            }
-        }
-        let result = stream::bind_path(&path, backlog, readable_all, writable_all).map(Bound);
-        Ok::<_, String>(Io(result))
+            .map(Bound)
+        })();
+        Ok::<_, String>(PathIo(result))
     })
 }
 
@@ -1161,14 +1232,10 @@ fn tcp_connect_path_start<'js>(
     path: String,
     referenced: bool,
 ) -> Result<Value<'js>> {
-    #[cfg(unix)]
     let policy = tuki_core::permissions::current(ctx)?;
     #[cfg(unix)]
     let path = if policy.is_enabled() {
-        std::path::absolute(path)?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| Error::type_error("Invalid socket path"))?
+        snapshot_socket_path(path)?
     } else {
         path
     };
@@ -1183,37 +1250,43 @@ fn tcp_connect_path_start<'js>(
     let (promise, task) = ops::spawn_tracked(
         ctx,
         async move {
-            #[cfg(unix)]
             let connect = async {
                 use std::future::Future;
-                use tuki_core::permissions::{PATH_GATE, PermissionDescriptor, PermissionKind};
+                #[cfg(unix)]
                 let mut first = true;
                 let mut future = std::pin::pin!(stream::connect_path(&path));
-                // UnixStream::connect initiates the OS connection on the first
-                // poll. Guard that poll without holding a lock across await.
                 std::future::poll_fn(|cx| {
+                    #[cfg(unix)]
                     if std::mem::take(&mut first) {
+                        use tuki_core::permissions::{PATH_GATE, PathAccess, PermissionKind};
                         let _gate = policy
                             .is_enabled()
                             .then(|| PATH_GATE.lock().unwrap_or_else(|e| e.into_inner()));
-                        if !policy.allows_all(PermissionKind::Read) {
-                            let authorized = PermissionDescriptor::new(PermissionKind::Read, &path)
-                                .is_ok_and(|descriptor| policy.query(&descriptor).granted());
-                            if !authorized {
-                                return std::task::Poll::Ready(Err(
-                                    std::io::ErrorKind::PermissionDenied.into(),
-                                ));
-                            }
+                        if let Err(error) = recheck_path_network(&policy).and_then(|()| {
+                            recheck_socket_path(
+                                &policy,
+                                PermissionKind::Read,
+                                &path,
+                                PathAccess::Follow,
+                            )
+                            .map(|_| ())
+                        }) {
+                            return std::task::Poll::Ready(Err(error));
                         }
-                        future.as_mut().poll(cx)
-                    } else {
-                        future.as_mut().poll(cx)
+                        // UnixStream::connect initiates the OS connection on
+                        // its first poll. Do not hold the gate across await.
+                        return future.as_mut().poll(cx);
                     }
+                    // A Windows pipe connection can retry after a busy pipe;
+                    // recheck before the next attempt.
+                    #[cfg(not(unix))]
+                    if let Err(error) = recheck_path_network(&policy) {
+                        return std::task::Poll::Ready(Err(error));
+                    }
+                    future.as_mut().poll(cx)
                 })
                 .await
             };
-            #[cfg(not(unix))]
-            let connect = stream::connect_path(&path);
             let result = if *closed.borrow() {
                 Ok(None)
             } else {
@@ -1223,7 +1296,7 @@ fn tcp_connect_path_start<'js>(
                     result = connect => result.map(Some),
                 }
             };
-            Ok::<_, String>(Io(result))
+            Ok::<_, String>(PathIo(result))
         },
         referenced,
     )?;
@@ -1250,6 +1323,28 @@ extension! {
 mod tests {
     use super::*;
     use tuki_core::{Tuki, extension::Extension, state};
+
+    #[cfg(unix)]
+    #[test]
+    fn category_wide_socket_grant_records_entry_for_cleanup() {
+        use tuki_core::permissions::{PathAccess, PermissionKind, PermissionsContainer};
+        let policy = PermissionsContainer::allow_all();
+        let path =
+            std::env::temp_dir().join(format!("tuki-category-socket-{}", std::process::id()));
+        let entry = recheck_socket_path(
+            &policy,
+            PermissionKind::Write,
+            path.to_str().unwrap(),
+            PathAccess::Entry,
+        )
+        .unwrap()
+        .expect("restricted whole-category grant must retain the entry");
+        assert!(policy.query(&entry).granted());
+        policy.drop_permission(&tuki_core::permissions::PermissionDescriptor::category(
+            PermissionKind::Write,
+        ));
+        assert!(!policy.query(&entry).granted());
+    }
 
     struct QueuedConnection(Option<Connected>);
 

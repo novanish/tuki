@@ -423,7 +423,11 @@ fn mkdir_recursive(access: &crate::access::Access, path: &Path, mode: u32) -> Fs
         .map(|first| first.to_string_lossy().into_owned());
 
     for directory in missing.into_iter().rev() {
-        access.check_current(tuki_core::permissions::PermissionKind::Write, directory)?;
+        access.check_current(
+            tuki_core::permissions::PermissionKind::Write,
+            directory,
+            tuki_core::permissions::PathAccess::Entry,
+        )?;
         match create_directory(directory, mode) {
             Ok(()) => {}
             // Another process may create a directory at the same time.
@@ -522,11 +526,16 @@ fn random_suffix(attempt: u32) -> String {
     suffix
 }
 
-fn mkdtemp(prefix: &str) -> FsResult<Output> {
+fn mkdtemp(access: &crate::access::Access, prefix: &str) -> FsResult<Output> {
     let template = || format!("{prefix}XXXXXX");
 
     for attempt in 0..100 {
         let candidate = format!("{prefix}{}", random_suffix(attempt));
+        access.check_current(
+            tuki_core::permissions::PermissionKind::Write,
+            Path::new(&candidate),
+            tuki_core::permissions::PathAccess::Entry,
+        )?;
 
         match create_directory(Path::new(&candidate), 0o700) {
             Ok(()) => return Ok(Output::Text(candidate)),
@@ -912,7 +921,7 @@ fn execute(
         READLINK => fs::read_link(path)
             .syscall("readlink", path)
             .map(|target| Output::Text(target.to_string_lossy().into_owned())),
-        MKDTEMP => mkdtemp(path_text),
+        MKDTEMP => mkdtemp(authorization, path_text),
         ACCESS => done(access(path, mode), "access"),
         RENAME => done_with_dest(fs::rename(path, dest), "rename"),
         COPYFILE => done_with_dest(copy_file(path, dest, flags), "copyfile"),
@@ -940,43 +949,65 @@ fn check_path_permissions(
     flags: u32,
     access: &mut crate::access::Access,
 ) -> Result<()> {
-    use tuki_core::permissions::PermissionKind::*;
-    let mut check = |kind, path| access.check(ctx, kind, path, "fs");
+    use tuki_core::permissions::{
+        PathAccess::{Entry, Follow},
+        PermissionKind::*,
+    };
+    let mut check = |kind, path, mode| access.check_path(ctx, kind, path, mode, "fs");
     match operation {
-        STAT | LSTAT | READDIR | REALPATH | READLINK => check(Read, path),
+        STAT | READDIR | REALPATH => check(Read, path, Follow),
+        LSTAT | READLINK => check(Read, path, Entry),
         ACCESS => {
-            check(Read, path)?;
+            check(Read, path, Follow)?;
             if mode & 2 != 0 {
-                check(Write, path)?;
+                check(Write, path, Follow)?;
             }
             Ok(())
         }
         COPYFILE => {
-            check(Read, path)?;
-            check(Write, dest)
+            check(Read, path, Follow)?;
+            check(
+                Write,
+                dest,
+                if flags & COPYFILE_EXCL != 0 {
+                    Entry
+                } else {
+                    Follow
+                },
+            )
         }
         LINK => {
-            check(Read, path)?;
-            check(Write, path)?;
-            check(Write, dest)
+            check(Read, path, Entry)?;
+            check(Write, path, Entry)?;
+            // Linux links the final symlink itself. On macOS and Windows,
+            // hard-link creation follows it. Keep the native behavior but
+            // require access to the target as well on those platforms.
+            #[cfg(not(target_os = "linux"))]
+            {
+                check(Read, path, Follow)?;
+                check(Write, path, Follow)?;
+            }
+            check(Write, dest, Entry)
         }
         RENAME => {
-            check(Read, path)?;
-            check(Write, path)?;
-            check(Write, dest)
+            check(Read, path, Entry)?;
+            check(Write, path, Entry)?;
+            check(Write, dest, Entry)
         }
-        SYMLINK => check(Write, dest),
+        SYMLINK => check(Write, dest, Entry),
         MKDTEMP => {
-            // The generated directory is a sibling of the prefix.
-            let parent = Path::new(path)
+            // Appending the suffix before finding the parent preserves a
+            // trailing separator (which creates a child of the prefix).
+            let template = format!("{path}XXXXXX");
+            let parent = Path::new(&template)
                 .parent()
                 .and_then(Path::to_str)
                 .filter(|path| !path.is_empty())
                 .unwrap_or(".");
-            check(Write, parent)
+            check(Write, parent, Follow)
         }
         MKDIR if flags & 1 != 0 => {
-            check(Write, path)?;
+            check(Write, path, Follow)?;
             let mut parent = Path::new(path).parent();
             while let Some(directory) = parent.filter(|p| !p.as_os_str().is_empty()) {
                 if directory.exists() {
@@ -985,12 +1016,14 @@ fn check_path_permissions(
                 let text = directory
                     .to_str()
                     .ok_or_else(|| Error::type_error("Invalid directory"))?;
-                check(Write, text)?;
+                check(Write, text, Entry)?;
                 parent = directory.parent();
             }
             Ok(())
         }
-        MKDIR | UNLINK | RMDIR | RM | TRUNCATE | CHMOD | CHOWN => check(Write, path),
+        MKDIR | UNLINK | RMDIR | RM => check(Write, path, Entry),
+        CHMOD | CHOWN if flags & 1 != 0 => check(Write, path, Entry),
+        TRUNCATE | CHMOD | CHOWN => check(Write, path, Follow),
         _ => Ok(()),
     }
 }
@@ -1106,11 +1139,16 @@ pub fn path_times_sync<'js>(
 ) -> Result<Value<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
-        "utime",
+        if follow {
+            tuki_core::permissions::PathAccess::Follow
+        } else {
+            tuki_core::permissions::PathAccess::Entry
+        },
+        if follow { "utime" } else { "lutime" },
     )?;
     let vfs = tuki_core::vfs::current(ctx)?;
 
@@ -1127,11 +1165,16 @@ pub fn path_times_async<'js>(
 ) -> Result<Promise<'js>> {
     let mut access = crate::access::Access::new(ctx)?;
     let path = access.path(path)?;
-    access.check(
+    access.check_path(
         ctx,
         tuki_core::permissions::PermissionKind::Write,
         &path,
-        "utime",
+        if follow {
+            tuki_core::permissions::PathAccess::Follow
+        } else {
+            tuki_core::permissions::PathAccess::Entry
+        },
+        if follow { "utime" } else { "lutime" },
     )?;
     let vfs = tuki_core::vfs::current(ctx)?;
 
