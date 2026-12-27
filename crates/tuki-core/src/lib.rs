@@ -30,4 +30,4 @@ pub mod version;
 pub mod vfs;
 
 pub use http;
-pub use runtime::tuki::{RuntimeBuilder, Tuki};
+pub use runtime::tuki::{FetchRequestBody, FetchResponseBody, RuntimeBuilder, Tuki};

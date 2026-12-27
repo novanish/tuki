@@ -26,8 +26,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let req = Request::builder()
         .uri("https://example.test/hello")
         .body(Vec::<u8>::new())?;
-    let res = runtime.dispatch_fetch(req).await?;
-    println!("{}: {}", res.status(), String::from_utf8_lossy(res.body()));
+    let mut res = runtime.dispatch_fetch(req).await?;
+    println!("{}", res.status());
+
+    while let Some(chunk) = res.body_mut().next_chunk().await? {
+        println!("{}", String::from_utf8_lossy(&chunk));
+    }
     Ok(())
 }
 ```
@@ -39,8 +43,63 @@ module state and run sequentially on the owning VM thread. Handler rejections an
 invalid responses become Rust errors rather than automatic 500 responses. The host
 owns routing, HTTP framing (including HEAD), limits, timeouts, and any networking.
 
-`dispatch_fetch()` accepts a buffered request with an absolute HTTP(S) URI and returns a
-buffered response. A stream returned by JavaScript is consumed before Rust receives
-the response. Incremental response streaming, per-request cancellation and worker pooling are unsupported. Unrelated pending tasks are retained, but JavaScript only
-advances when the runtime is driven. If an in-flight dispatch is cancelled, discard
-the runtime. This API does not sandbox untrusted code. Choose extensions and isolation appropriate for the host.
+`dispatch_fetch()` requires an absolute HTTP(S) URI. Its request body accepts
+`FetchRequestBody::Empty`, a `Vec<u8>`, or `FetchRequestBody::stream(source)`, where `source` implements
+`futures_core::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static`. Request chunks
+are read on demand. Unlike an empty buffered body, a stream is a present Fetch body,
+so GET and HEAD requests cannot carry one.
+
+The response arrives when the handler returns its headers. Call `next_chunk().await`
+on its body to receive owned byte chunks until it returns `None`. The handler can
+return a response before the request stream ends, including an echo of `request.body`:
+
+```ts
+// echo.mts
+export default {
+    fetch(request: Request) {
+        return new Response(request.body);
+    },
+};
+```
+
+This Rust example uses `futures-util` to create a stream:
+
+```rust
+use futures_util::stream;
+use tuki_runtime::{builder, http::Request, FetchRequestBody};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = builder().build()?;
+    runtime.load_main_module("echo.mts").await?;
+
+    let source = stream::iter([
+        Ok::<_, std::io::Error>(b"hello ".to_vec()),
+        Ok(b"world".to_vec()),
+    ]);
+    let request = Request::builder()
+        .method("POST")
+        .uri("https://example.test/echo")
+        .body(FetchRequestBody::stream(source))?;
+    let mut response = runtime.dispatch_fetch(request).await?;
+    println!("{}", response.status());
+
+    while let Some(chunk) = response.body_mut().next_chunk().await? {
+        println!("{:?}", chunk);
+    }
+    Ok(())
+}
+```
+
+The response body borrows the runtime. Finish reading and drop the response before
+starting another dispatch, or consume the body with `response.into_body().cancel().await`.
+Cancellation stops the request source and waits for the response stream's cancellation
+hook. Dropping an unfinished body starts cancellation. The next dispatch waits for that
+cleanup and reports any cancellation error before invoking its handler. Response stream
+errors after headers are returned by `next_chunk()`.
+
+JavaScript advances only while a dispatch, body read, or cancellation drives the runtime.
+Unrelated pending tasks are retained. If a pending dispatch, body read, or cancellation
+future is dropped, discard the runtime. Streaming request trailers and worker pooling
+are unsupported. This API does not sandbox untrusted code. Choose extensions and isolation
+appropriate for the host.

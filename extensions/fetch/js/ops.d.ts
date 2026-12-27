@@ -1,4 +1,5 @@
 declare module 'tuki:fetch/ops' {
+    export function embeddedRequestBody(body: unknown): unknown;
     export type WebSocketEvent =
         | ['open', string]
         | ['message', string | Uint8Array]

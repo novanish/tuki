@@ -1,7 +1,7 @@
 //! The standard Tuki API set, assembled from statically linked extensions.
 
 pub use tuki_core::module_loader::syntax::eval_has_module_syntax;
-pub use tuki_core::runtime::tuki::{RuntimeBuilder, Tuki};
+pub use tuki_core::runtime::tuki::{FetchRequestBody, FetchResponseBody, RuntimeBuilder, Tuki};
 pub use tuki_core::{engine, error, http, module_loader, permissions, types, version, vfs};
 
 #[cfg(feature = "node")]

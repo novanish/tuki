@@ -30,9 +30,12 @@ use crate::{
     permissions::PermissionsContainer,
     state::State,
     types::Result,
-    values::{self, Ctx, Function, IntoJs, Object, Persistent, Promise, Uint8Array},
+    values::{self, Ctx, Function, Object, Persistent, Promise},
     vfs::{FileAccessLog, Vfs},
 };
+
+mod fetch;
+pub use fetch::{FetchRequestBody, FetchResponseBody};
 
 struct FetchHandler {
     receiver: Persistent,
@@ -63,6 +66,7 @@ pub struct Tuki {
     _source_maps: Rc<SourceMapState>,
     event_loop: EventLoop,
     fetch_handler: Option<FetchHandler>,
+    fetch_cleanup: Option<Result<Persistent>>,
     engine: Engine,
     interrupt: InterruptHandle,
 }
@@ -130,6 +134,7 @@ impl Tuki {
             _source_maps: source_maps,
             event_loop,
             fetch_handler: None,
+            fetch_cleanup: None,
             engine,
             interrupt,
         };
@@ -283,9 +288,9 @@ impl Tuki {
 
         let (evaluation, namespace, dispatch) = self.engine.with(|ctx| {
             let result = (|| -> values::Result<_> {
-                let interfaces =
-                    evaluation::evaluate_sync(ctx, "tuki:fetch/interfaces", SyncLoad::Internal)?;
-                let dispatch: Function = interfaces.get("dispatchEmbeddedFetch")?;
+                let embedded =
+                    evaluation::evaluate_sync(ctx, "tuki:fetch/embedded", SyncLoad::Internal)?;
+                let dispatch: Function = embedded.get("dispatchEmbeddedFetch")?;
                 let module = loader::load_module(ctx, "tuki:main", &identity, &[], None)?;
                 let promise = evaluation::evaluate(ctx, module)?;
                 let namespace = Object::from_raw(ctx, module.get_module_namespace(ctx.vm()));
@@ -315,106 +320,6 @@ impl Tuki {
             result.map_err(|error| event_loop::exception(ctx, error))
         })?);
         Ok(())
-    }
-
-    /// Invoke the loaded module's `default.fetch(request)` on this VM.
-    ///
-    /// Requests require an absolute HTTP(S) URI. The body is copied into the VM;
-    /// an empty input is represented as a null Fetch body. The returned HTTP response
-    /// has owned, buffered bytes, including when JavaScript returns a stream.
-    /// There is no listener, HTTP framing, or implicit 500 response: handler errors
-    /// are returned to the Rust caller. Calls are sequential on a runtime. Dropping
-    /// an in-flight dispatch future cancels native work; discard that runtime.
-    pub async fn dispatch_fetch<B: AsRef<[u8]>>(
-        &mut self,
-        request: http::Request<B>,
-    ) -> Result<http::Response<Vec<u8>>> {
-        self.ensure_usable()?;
-        let handler = self.fetch_handler.as_ref().ok_or_else(|| {
-            TukiError::Exception("Call load_main_module before dispatch_fetch".into())
-        })?;
-        let (parts, body) = request.into_parts();
-        if !matches!(parts.uri.scheme_str(), Some("http" | "https"))
-            || parts.uri.authority().is_none()
-        {
-            return Err(TukiError::Exception(
-                "Fetch request requires an absolute HTTP(S) URI".into(),
-            ));
-        }
-        let (names, values): (Vec<_>, Vec<_>) = parts
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    value
-                        .as_bytes()
-                        .iter()
-                        .map(|&byte| char::from(byte))
-                        .collect::<String>(),
-                )
-            })
-            .unzip();
-        let evaluation = self.engine.with(|ctx| {
-            let result = (|| -> values::Result<_> {
-                let dispatch: Function = handler.dispatch.restore(ctx)?;
-                let body = if body.as_ref().is_empty() {
-                    ctx.null()
-                } else {
-                    Uint8Array::new(ctx, body.as_ref())?.as_value()
-                };
-                let promise = dispatch.call(
-                    ctx.undefined(),
-                    &[
-                        handler.receiver.value(ctx)?,
-                        handler.function.value(ctx)?,
-                        ctx.string(&parts.uri.to_string()),
-                        ctx.string(parts.method.as_str()),
-                        names.into_js(ctx)?,
-                        values.into_js(ctx)?,
-                        body,
-                    ],
-                )?;
-                Ok(Persistent::save(promise))
-            })();
-            result.map_err(|error| event_loop::exception(ctx, error))
-        })?;
-        self.event_loop
-            .run_embedded(&self.engine, &evaluation)
-            .await?;
-        let (status, names, values, body) = self.engine.with(|ctx| {
-            let result = (|| -> values::Result<_> {
-                let promise: Promise = evaluation.restore(ctx)?;
-                let result = promise
-                    .result()
-                    .as_object()
-                    .ok_or_else(|| values::Error::type_error("Invalid embedded fetch result"))?;
-                let status: u32 = result.get("status")?;
-                let names: Vec<String> = result.get("names")?;
-                let values: Vec<String> = result.get("values")?;
-                let bytes: crate::bytes::Bytes = result.get("bytes")?;
-                Ok((status, names, values, bytes.0))
-            })();
-            result.map_err(|error| event_loop::exception(ctx, error))
-        })?;
-        let mut response = http::Response::new(body);
-        *response.status_mut() = u16::try_from(status)
-            .ok()
-            .and_then(|status| http::StatusCode::from_u16(status).ok())
-            .ok_or_else(|| TukiError::Exception("Invalid fetch response status".into()))?;
-        for (name, value) in names.into_iter().zip(values) {
-            let name = http::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|error| TukiError::Exception(error.to_string()))?;
-            let bytes = value
-                .chars()
-                .map(|character| u8::try_from(character as u32))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| TukiError::Exception("Invalid fetch response header value".into()))?;
-            let value = http::HeaderValue::from_bytes(&bytes)
-                .map_err(|error| TukiError::Exception(error.to_string()))?;
-            response.headers_mut().append(name, value);
-        }
-        Ok(response)
     }
 
     pub async fn execute_main_module(&mut self, path: &str) -> Result<()> {
@@ -644,6 +549,7 @@ impl Drop for Tuki {
 
         // Extension state and the embedded handler may hold Persistent values.
         self.fetch_handler = None;
+        self.fetch_cleanup = None;
         self.state.clear();
 
         if let Ok(host) = HostState::get(vm) {
