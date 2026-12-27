@@ -75,21 +75,21 @@ Each category has an allow flag and a deny flag. The names in the first column a
 also used in permission descriptors. Configuration uses `netConnect` and
 `netListen` for the directional network categories.
 
-| Name        | Controls                                                  | Optional resource                 |
-| ----------- | --------------------------------------------------------- | --------------------------------- |
-| `read`      | Filesystem reads, metadata, directory listing and watches | File or directory path            |
-| `write`     | Filesystem writes and mutations                           | File or directory path            |
-| `net`       | Both network directions                                  | Hostname or IP, optionally a port |
-| `net-connect` | Outbound network connections and explicit DNS queries | Hostname, IP or port |
-| `net-listen` | Network listeners and explicit UDP binds | Hostname, IP or port |
-| `env`       | Reading and modifying `process.env`                       | Environment variable name         |
-| `run`       | Launching child processes                                 | Executable path                   |
-| `sys`       | Selected host information and process operations          | Operation name                    |
-| `ffi`       | Dynamic libraries and native memory access                | Library path                      |
-| `addons`    | Loading native Node-API addons                            | Addon path                        |
-| `worker`    | Creating Web Workers and Node worker threads              | None                              |
-| `import`    | Reserved for future import permission checks              | Path                              |
-| `inspector` | Reserved for future inspector connections                 | None                              |
+| Name          | Controls                                                  | Optional resource                 |
+| ------------- | --------------------------------------------------------- | --------------------------------- |
+| `read`        | Filesystem reads, metadata, directory listing and watches | File or directory path            |
+| `write`       | Filesystem writes and mutations                           | File or directory path            |
+| `net`         | Both network directions                                   | Hostname or IP, optionally a port |
+| `net-connect` | Outbound network connections and explicit DNS queries     | Hostname, IP or port              |
+| `net-listen`  | Network listeners and explicit UDP binds                  | Hostname, IP or port              |
+| `env`         | Reading and modifying `process.env`                       | Environment variable name         |
+| `run`         | Launching child processes                                 | Executable path                   |
+| `sys`         | Selected host information and process operations          | Operation name                    |
+| `ffi`         | Dynamic libraries and native memory access                | Library path                      |
+| `addons`      | Loading native Node-API addons                            | Addon path                        |
+| `worker`      | Creating Web Workers and Node worker threads              | None                              |
+| `import`      | Reserved for future import permission checks              | Path                              |
+| `inspector`   | Reserved for future inspector connections                 | None                              |
 
 Remote imports and inspector connections are not supported. Ordinary local module
 loading is not controlled by `read` or `import`. The `worker` and `inspector` flags do
@@ -138,16 +138,16 @@ tuki --allow-net --deny-net-listen main.mjs
 Use hostnames, IP addresses and optional port numbers without a URL scheme or path.
 Hostnames are case-insensitive. IPv6 addresses with ports must use brackets.
 
-| Resource | Meaning |
-| --- | --- |
-| `localhost:3000` | Specific hostname and port |
-| `127.0.0.1:3000` | Specific IPv4 address and port |
-| `[::1]:3000` | Specific IPv6 address and port |
-| `:3000` | Any host or interface on port 3000 |
-| `localhost` | Specific hostname on any port |
-| `0.0.0.0:3000` | IPv4 wildcard bind |
-| `[::]:3000` | IPv6 wildcard bind (may also expose IPv4) |
-| `127.0.0.1:0` | An OS-assigned ephemeral listen port |
+| Resource         | Meaning                                   |
+| ---------------- | ----------------------------------------- |
+| `localhost:3000` | Specific hostname and port                |
+| `127.0.0.1:3000` | Specific IPv4 address and port            |
+| `[::1]:3000`     | Specific IPv6 address and port            |
+| `:3000`          | Any host or interface on port 3000        |
+| `localhost`      | Specific hostname on any port             |
+| `0.0.0.0:3000`   | IPv4 wildcard bind                        |
+| `[::]:3000`      | IPv6 wildcard bind (may also expose IPv4) |
+| `127.0.0.1:0`    | An OS-assigned ephemeral listen port      |
 
 A grant for localhost does not permit an all-interface bind. A wildcard listen
 request is rejected if it overlaps a narrower explicit denial. Port zero is
@@ -335,16 +335,16 @@ if (status.state === 'granted' && !status.partial) {
 Every method takes a permission descriptor. Omitting the resource queries or requests
 the entire category, not just one of its resources.
 
-| Descriptor name                            | Resource property | Example                                              |
-| ------------------------------------------ | ----------------- | ---------------------------------------------------- |
-| `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                   |
-| `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`            |
-| `net-connect` | `host` | `{ name: 'net-connect', host: 'api.example.com:443' }` |
-| `net-listen` | `host` | `{ name: 'net-listen', host: ':3000' }` |
-| `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`              |
-| `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }` |
-| `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                  |
-| `worker`, `inspector`                      | None              | `{ name: 'worker' }`                                 |
+| Descriptor name                            | Resource property | Example                                                |
+| ------------------------------------------ | ----------------- | ------------------------------------------------------ |
+| `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                     |
+| `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`              |
+| `net-connect`                              | `host`            | `{ name: 'net-connect', host: 'api.example.com:443' }` |
+| `net-listen`                               | `host`            | `{ name: 'net-listen', host: ':3000' }`                |
+| `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`                |
+| `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }`   |
+| `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                    |
+| `worker`, `inspector`                      | None              | `{ name: 'worker' }`                                   |
 
 Resource values are strings. Relative paths are resolved against the process working
 directory when the descriptor is used. The runtime module is available in the standard
@@ -426,18 +426,18 @@ if (process.permission?.has('fs.read', './data')) {
 that subsequent requests cannot restore. Neither method closes previously acquired
 handles. The object is absent when permissions are disabled.
 
-| Node scope  | Tuki category |
-| ----------- | ------------- |
-| `fs.read`   | `read`        |
-| `fs.write`  | `write`       |
-| `child`     | `run`         |
-| `worker`    | `worker`      |
-| `addons`    | `addons`      |
-| `ffi`       | `ffi`         |
-| `net`       | `net`         |
+| Node scope    | Tuki category |
+| ------------- | ------------- |
+| `fs.read`     | `read`        |
+| `fs.write`    | `write`       |
+| `child`       | `run`         |
+| `worker`      | `worker`      |
+| `addons`      | `addons`      |
+| `ffi`         | `ffi`         |
+| `net`         | `net`         |
 | `net-connect` | `net-connect` |
-| `net-listen` | `net-listen` |
-| `inspector` | `inspector`   |
+| `net-listen`  | `net-listen`  |
+| `inspector`   | `inspector`   |
 
 Use `tuki:runtime` for environment and system permissions, status inspection and
 interactive requests. Tuki's opt-in policy and prompt semantics differ from Node's

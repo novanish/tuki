@@ -208,23 +208,24 @@ impl PermissionDescriptor {
     }
 
     fn intersects_denial(&self, request: &Self) -> bool {
-        if self.kind == PermissionKind::NetListen && request.kind == self.kind {
-            if let Some(Resource::Net { host, port }) = &request.resource {
-                // A wildcard bind exposes all interfaces (including IPv4 on
-                // dual-stack IPv6 sockets). Port zero may choose any port.
-                let scope = Self {
-                    kind: request.kind,
-                    resource: Some(Resource::Net {
-                        host: if is_wildcard(host) {
-                            String::new()
-                        } else {
-                            host.clone()
-                        },
-                        port: if *port == Some(0) { None } else { *port },
-                    }),
-                };
-                return self.overlaps(&scope);
-            }
+        if self.kind == PermissionKind::NetListen
+            && request.kind == self.kind
+            && let Some(Resource::Net { host, port }) = &request.resource
+        {
+            // A wildcard bind exposes all interfaces (including IPv4 on
+            // dual-stack IPv6 sockets). Port zero may choose any port.
+            let scope = Self {
+                kind: request.kind,
+                resource: Some(Resource::Net {
+                    host: if is_wildcard(host) {
+                        String::new()
+                    } else {
+                        host.clone()
+                    },
+                    port: if *port == Some(0) { None } else { *port },
+                }),
+            };
+            return self.overlaps(&scope);
         }
         self.overlaps(request)
     }

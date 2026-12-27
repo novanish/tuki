@@ -258,6 +258,9 @@ async fn connect_only_runtime_can_fetch_but_cannot_listen() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
             .unwrap();
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"tcp").await.unwrap();
     });
     let policy = PermissionsContainer::builder()
         .allow(PermissionDescriptor::new(PermissionKind::NetConnect, &format!(":{port}")).unwrap())
@@ -266,12 +269,19 @@ async fn connect_only_runtime_can_fetch_but_cannot_listen() {
     let mut runtime = builder().permissions(policy).build().unwrap();
     support::Fixture::new().run_entry(&mut runtime, "entry.mjs", &format!(r#"
         import {{ serve }} from 'tuki:http';
-        import {{ createServer }} from 'node:net';
+        import {{ createServer, createConnection, BlockList }} from 'node:net';
         import {{ createSocket }} from 'node:dgram';
         import Tuki from 'tuki:runtime';
         equal(Tuki.permissions.querySync({{ name: 'net-connect', host: '127.0.0.1:{port}' }}).state, 'granted');
         equal(Tuki.permissions.querySync({{ name: 'net-listen' }}).state, 'denied');
         equal(await (await fetch('http://127.0.0.1:{port}')).text(), 'ok');
+        await new Promise((resolve, reject) => {{
+            const socket = createConnection({{ host: 'localhost', port: {port}, family: 4, blockList: new BlockList() }});
+            let data = '';
+            socket.on('data', chunk => {{ data += chunk.toString(); }});
+            socket.on('error', reject);
+            socket.on('end', () => {{ equal(data, 'tcp'); resolve(); }});
+        }});
         let denied = false;
         try {{ serve({{ hostname: '127.0.0.1', port: 0, fetch: () => new Response('bad') }}); }}
         catch (error) {{ denied = error.code === 'ERR_ACCESS_DENIED'; }}
