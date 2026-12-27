@@ -2,7 +2,7 @@ import { primordials } from 'tuki:core/primordials';
 import { commonjsBuiltin } from 'tuki:core/ops';
 import { capture, get, has, install, inContext, withValue, disable } from 'tuki:core/async_context';
 import type { Context } from 'tuki:core/async_context';
-import { codedError, invalidArgType } from 'tuki:node/errors';
+import { codedError, invalidArgType, invalidArgValue } from 'tuki:node/errors';
 import { processExit, queueNextTick } from 'tuki:node/ops';
 import { emitWarning } from 'tuki:node/warnings';
 
@@ -246,6 +246,7 @@ interface HookCallbacks {
     after?: (asyncId: number) => void;
     destroy?: (asyncId: number) => void;
     promiseResolve?: (asyncId: number) => void;
+    trackPromises?: boolean;
 }
 
 const enabledHooks: AsyncHook[] = [];
@@ -433,12 +434,12 @@ class AsyncHook {
         callbacksOf = (hook) => hook.#callbacks;
     }
 
-    constructor(callbacks: HookCallbacks) {
+    constructor({ init, before, after, destroy, promiseResolve, trackPromises }: HookCallbacks) {
         const names: HookName[] = ['init', 'before', 'after', 'destroy', 'promiseResolve'];
-        const validated: Record<string, Function | undefined> = {};
+        const validated = { __proto__: null, init, before, after, destroy, promiseResolve };
 
         for (let index = 0; index < names.length; index++) {
-            const callback = callbacks?.[names[index]];
+            const callback = validated[names[index]];
 
             if (callback !== undefined && typeof callback !== 'function') {
                 throw codedError(
@@ -447,11 +448,20 @@ class AsyncHook {
                     `hook.${names[index]} must be a function`,
                 );
             }
-
-            validated[names[index]] = callback;
         }
 
-        this.#callbacks = validated as HookCallbacks;
+        if (trackPromises !== undefined && typeof trackPromises !== 'boolean') {
+            throw invalidArgType('trackPromises', 'of type boolean', trackPromises);
+        }
+        if (trackPromises === false && promiseResolve !== undefined) {
+            throw invalidArgValue(
+                'trackPromises',
+                trackPromises,
+                'must not be false when promiseResolve is enabled',
+            );
+        }
+
+        this.#callbacks = validated;
     }
 
     enable(): this {
