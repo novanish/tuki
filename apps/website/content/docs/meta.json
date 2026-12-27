@@ -17,6 +17,7 @@
     "fetch",
     "networking",
     "---Runtime APIs---",
+    "runtime",
     "workers",
     "async-context",
     "events",

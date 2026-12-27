@@ -47,14 +47,18 @@ pub fn run(payload: &'static [u8]) -> i32 {
     let vfs = match Vfs::from_static(payload) {
         Ok(vfs) => Arc::new(vfs),
         Err(error) => {
-            eprintln!("The embedded application cannot be read: {error}");
+            crate::diagnostics::error(format_args!(
+                "The embedded application cannot be read: {error}"
+            ));
             return 1;
         }
     };
     let options: EmbeddedOptions = match serde_json::from_value(vfs.options().clone()) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("The embedded application settings are invalid: {error}");
+            crate::diagnostics::error(format_args!(
+                "The embedded application settings are invalid: {error}"
+            ));
             return 1;
         }
     };
@@ -79,7 +83,7 @@ pub fn run(payload: &'static [u8]) -> i32 {
     match runtime {
         Ok(runtime) => runtime.block_on(execute(vfs, options)),
         Err(error) => {
-            eprintln!("Failed to start the async runtime: {error}");
+            crate::diagnostics::error(format_args!("Failed to start the async runtime: {error}"));
             1
         }
     }
@@ -124,7 +128,7 @@ async fn execute(vfs: Arc<Vfs>, options: EmbeddedOptions) -> i32 {
     let mut tuki: Tuki = match built {
         Ok(tuki) => tuki,
         Err(error) => {
-            eprintln!("{error}");
+            crate::diagnostics::error(error);
             return 1;
         }
     };
@@ -136,7 +140,7 @@ async fn execute(vfs: Arc<Vfs>, options: EmbeddedOptions) -> i32 {
         Ok(()) => tuki.exit_code().unwrap_or(0),
         Err(TukiError::Exit(code)) => code,
         Err(error) => {
-            eprintln!("{error}");
+            crate::diagnostics::error(error);
             1
         }
     }

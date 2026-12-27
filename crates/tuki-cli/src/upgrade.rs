@@ -126,10 +126,10 @@ async fn upgrade(requested: Option<&str>, force: bool) -> Result<()> {
         // The old running image may remain locked until this process exits.
         if fs::remove_file(&backup).is_err() {
             let recovery = staging.keep();
-            eprintln!(
+            crate::diagnostics::warning(&format!(
                 "Old executable retained in {}; remove it after upgrade exits.",
                 recovery.display()
-            );
+            ));
         }
     }
     println!("Upgraded Tuki {current} to {version}.");

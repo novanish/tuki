@@ -3,7 +3,6 @@
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 use clap::Args;
@@ -228,11 +227,19 @@ fn add_cli(
         if values.is_empty() {
             builder = rule(builder, PermissionDescriptor::category(kind), deny);
         } else {
-            for value in values.split(',') {
+            let resources = if values.starts_with('"') {
+                vec![
+                    serde_json::from_str::<String>(values)
+                        .map_err(|error| format!("Invalid quoted permission resource: {error}"))?,
+                ]
+            } else {
+                values.split(',').map(str::to_owned).collect()
+            };
+            for value in resources {
                 if value.is_empty() {
                     return Err("Empty permission resource".into());
                 }
-                builder = rule(builder, descriptor(kind, value, base, deny)?, deny);
+                builder = rule(builder, descriptor(kind, &value, base, deny)?, deny);
             }
         }
     }
@@ -440,48 +447,131 @@ impl PermissionFlags {
             && io::stdin().is_terminal()
             && io::stderr().is_terminal()
         {
-            builder = builder.prompter(TerminalPrompter(Mutex::new(())));
+            builder = builder.prompter(TerminalPrompter);
         }
         Ok(builder.build())
     }
 }
 
 /// Shared by workers through the parent policy. Render untrusted strings with
-/// debug escaping so module names cannot inject terminal control sequences.
-struct TerminalPrompter(Mutex<()>);
+/// visible escaping so module names cannot inject terminal control sequences.
+struct TerminalPrompter;
+
+fn scoped_flag(kind: PermissionKind, resource: &str) -> String {
+    // A JSON string keeps commas and control characters in one resource. The
+    // shell receives it as a literal argument and the CLI decodes it once.
+    let mut encoded = serde_json::Value::String(resource.to_owned()).to_string();
+    for character in resource
+        .chars()
+        .filter(|character| crate::diagnostics::is_format_control(*character))
+    {
+        encoded = encoded.replace(character, &format!("\\u{:04x}", character as u32));
+    }
+    let flag = format!("--allow-{}={encoded}", kind.as_str());
+    let quoted = if cfg!(windows) {
+        flag.replace('\'', "''")
+    } else {
+        flag.replace('\'', "'\"'\"'")
+    };
+    format!("'{quoted}'")
+}
+
 impl PermissionPrompter for TerminalPrompter {
     fn prompt(&self, request: &PermissionRequest) -> PermissionDecision {
-        let _guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let mut stderr = io::stderr().lock();
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return PermissionDecision::Deny;
+        }
         let result = (|| -> io::Result<PermissionDecision> {
-            writeln!(stderr, "Tuki requests {:?}", request.descriptor.to_string())?;
-            if let Some(api) = &request.api_name {
-                writeln!(stderr, "  requested by {api:?}")?;
-            }
-            for frame in &request.stack {
-                if let Some(file) = &frame.file {
-                    writeln!(
-                        stderr,
-                        "  at {:?} ({file:?}:{}:{})",
-                        frame.function.as_deref().unwrap_or("<anonymous>"),
-                        frame.line.unwrap_or(0),
-                        frame.column.unwrap_or(0)
-                    )?;
-                }
-            }
-            write!(
-                stderr,
-                "[y] allow, [A] allow category, [n] deny, [N] deny category: "
+            let input = tuki_runtime::terminal_input::PromptInput::acquire_cancellable(
+                &request.cancellation,
             )?;
+            let mut mode = crate::terminal::Mode::acquire()?;
+            let _stdout = io::stdout().lock();
+            let mut stderr = io::stderr().lock();
+            let escape = crate::diagnostics::metadata;
+            let paint = crate::diagnostics::paint;
+            writeln!(
+                stderr,
+                "┏ {} Tuki requests {} access{}.",
+                paint("⚠", "33;1"),
+                paint(request.descriptor.kind().as_str(), "35;1"),
+                request
+                    .descriptor
+                    .resource()
+                    .map(|resource| {
+                        format!(
+                            " to {}",
+                            paint(
+                                &escape(&serde_json::Value::String(resource).to_string()),
+                                "36;1"
+                            )
+                        )
+                    })
+                    .unwrap_or_default(),
+            )?;
+            if let Some(api) = &request.api_name {
+                writeln!(stderr, "┠─ Requested by `{}` API.", escape(api))?;
+            }
+            if std::env::var("TUKI_TRACE_PERMISSIONS").as_deref() == Ok("1") {
+                for frame in &request.stack {
+                    if let Some(file) = &frame.file {
+                        writeln!(
+                            stderr,
+                            "┃  at {} ({}:{}:{})",
+                            escape(frame.function.as_deref().unwrap_or("<anonymous>")),
+                            escape(file),
+                            frame.line.unwrap_or(0),
+                            frame.column.unwrap_or(0)
+                        )?;
+                    }
+                }
+            } else {
+                writeln!(
+                    stderr,
+                    "┠─ Set TUKI_TRACE_PERMISSIONS=1 to see a stack trace."
+                )?;
+            }
+            writeln!(
+                stderr,
+                "┠─ Learn more at: https://tuki.js.org/docs/permissions#{}",
+                match request.descriptor.kind() {
+                    PermissionKind::Read | PermissionKind::Write | PermissionKind::Import =>
+                        "filesystem",
+                    PermissionKind::Net
+                    | PermissionKind::NetConnect
+                    | PermissionKind::NetListen => "network",
+                    PermissionKind::Env | PermissionKind::Sys => "environment-and-system",
+                    PermissionKind::Worker => "worker-permissions",
+                    PermissionKind::Inspector => "permission-categories",
+                    PermissionKind::Run | PermissionKind::Addons | PermissionKind::Ffi =>
+                        "subprocesses-native-code-and-storage",
+                }
+            )?;
+            if let Some(resource) = request.descriptor.resource() {
+                let flag = scoped_flag(request.descriptor.kind(), &resource);
+                writeln!(stderr, "┠─ Run again with {flag} to bypass this prompt.")?;
+            }
+            writeln!(stderr, "┠─ y: allow this resource; A: allow this category.")?;
+            writeln!(stderr, "┠─ n: deny this resource; N: deny this category.")?;
+            write!(stderr, "┗ Allow? {} > ", paint("[y/A/n/N]", "32;1"))?;
             stderr.flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            Ok(match line.trim() {
-                "y" | "Y" => PermissionDecision::Allow,
-                "A" => PermissionDecision::AllowAll,
-                "N" => PermissionDecision::DenyAll,
+            let bytes = input.read_cancellable(&request.cancellation, || {
+                crate::terminal::read(&request.cancellation)
+            })?;
+            let answer = bytes
+                .strip_suffix(b"\r\n")
+                .or_else(|| bytes.strip_suffix(b"\r"))
+                .or_else(|| bytes.strip_suffix(b"\n"))
+                .unwrap_or(&bytes);
+            let decision = match answer {
+                [b'y' | b'Y'] => PermissionDecision::Allow,
+                [b'A'] => PermissionDecision::AllowAll,
+                [b'N'] => PermissionDecision::DenyAll,
                 _ => PermissionDecision::Deny,
-            })
+            };
+            writeln!(stderr)?;
+            mode.restore()?;
+            Ok(decision)
         })();
         result.unwrap_or(PermissionDecision::Deny)
     }
@@ -551,6 +641,47 @@ mod tests {
         }
         assert!(permissions.allows_all(PermissionKind::Read));
         assert_eq!(cli.script.as_deref(), Some("main.js"));
+    }
+
+    #[test]
+    fn quoted_resources_round_trip_without_expanding_the_grant() {
+        for resource in [
+            "comma,name",
+            "quote\"name",
+            "line\nbreak",
+            "apostrophe'name",
+            "\u{202e}name",
+        ] {
+            let encoded = serde_json::to_string(resource).unwrap();
+            let argument = format!("--allow-env={encoded}");
+            let cli = Cli::try_parse_from(["tuki", &argument, "--no-prompt"]).unwrap();
+            let policy = cli.flags.build(None).unwrap();
+            let descriptor = PermissionDescriptor::new(PermissionKind::Env, resource).unwrap();
+            assert!(policy.query(&descriptor).granted());
+            assert!(!policy.allows_all(PermissionKind::Env));
+            assert!(
+                !policy
+                    .query(&PermissionDescriptor::new(PermissionKind::Env, "OTHER").unwrap())
+                    .granted()
+            );
+
+            let flag = scoped_flag(PermissionKind::Env, resource);
+            assert!(!flag.chars().any(char::is_control));
+            assert!(!flag.contains('\u{202e}'));
+            assert!(flag.starts_with("'--allow-env="));
+        }
+    }
+
+    #[test]
+    fn malformed_or_empty_quoted_resources_are_rejected() {
+        for argument in [
+            "--allow-env=\"\"",
+            "--allow-env=\"unterminated",
+            "--allow-env=\"one\",two",
+        ] {
+            let cli = Cli::try_parse_from(["tuki", argument]).unwrap();
+            assert!(cli.flags.build(None).is_err());
+        }
     }
 
     #[test]

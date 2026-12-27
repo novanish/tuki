@@ -335,7 +335,7 @@ fn compile_reports_missing_entrypoints() {
     let output = tuki(project.path(), &["compile", "missing.ts"]);
 
     assert!(!output.status.success());
-    assert!(text(&output.stderr).starts_with("Compilation failed:"));
+    assert!(text(&output.stderr).starts_with("error: Compilation failed:"));
 }
 
 /// Install a copy of this executable in the runtime cache as the executable of

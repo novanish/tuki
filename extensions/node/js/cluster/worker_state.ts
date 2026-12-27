@@ -1,6 +1,6 @@
 import { primordials } from 'tuki:core/primordials';
 import { EventEmitter } from 'node:events';
-import process from 'tuki:node/process-core';
+import process, { consumeInternalEnvironment } from 'tuki:node/process-core';
 import { codedError } from 'tuki:node/errors';
 
 const {
@@ -119,9 +119,9 @@ export function getWorker(): Worker | undefined {
 }
 
 export function initializeClusterWorker(): void {
-    const id = primordials.ObjectGetOwnPropertyDescriptor(process.env, 'NODE_UNIQUE_ID')?.value;
-    if (id === undefined || currentWorker !== undefined) return;
-    delete process.env.NODE_UNIQUE_ID;
+    if (currentWorker !== undefined) return;
+    const id = consumeInternalEnvironment('NODE_UNIQUE_ID');
+    if (id === undefined) return;
     const worker = new Worker({ id: Number(id), process, state: 'online' });
     currentWorker = worker;
 

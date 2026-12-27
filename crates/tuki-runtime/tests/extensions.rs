@@ -278,10 +278,7 @@ async fn extension_stacks_are_mapped_even_without_runtime_typescript() {
         .unwrap_err()
         .to_string();
 
-    assert!(
-        error.contains("tests/extension-fixture/js/mod.ts:7:11"),
-        "{error}"
-    );
+    assert!(error.contains("ext:test-extension/mod.ts:7:11"), "{error}");
 }
 
 #[cfg(feature = "timers")]

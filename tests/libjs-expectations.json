@@ -9,7 +9,7 @@
           "code": 1,
           "signal": null,
           "stdout": "@@TUKI_ASSERT@@1\n@@TUKI_ASSERT@@2\n@@TUKI_ASSERT@@3\n@@TUKI_ASSERT@@4\n",
-          "stderr": "AssertionError:     at file://<fixture>/work/main.js:20:15\n\n    at assert (file://<fixture>/harness/assert.mjs:46:27)\n    at assert (file://<fixture>/harness/scenario.mjs:13:10)\n    at file://<fixture>/work/main.js:25:7\n"
+          "stderr": "error: AssertionError:     at <anonymous> (native)\n    at file://<fixture>/work/main.js:20:15\n\n    at assert (file://<fixture>/harness/assert.mjs:46:27)\n    at assert (file://<fixture>/harness/scenario.mjs:13:10)\n    at file://<fixture>/work/main.js:25:7\n"
         }
       }
     },
@@ -21,7 +21,7 @@
           "code": 1,
           "signal": null,
           "stdout": "@@TUKI_ASSERT@@1\n@@TUKI_ASSERT@@2\n",
-          "stderr": "AssertionError: Expected \"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED\", received undefined\n    at assertStrictEquals (file://<fixture>/harness/assert.mjs:51:15)\n    at assertStrictEquals (file://<fixture>/harness/scenario.mjs:18:10)\n    at file://<fixture>/work/main.js:20:10\n    at file://<fixture>/work/main.js:2:1\n"
+          "stderr": "error: AssertionError: Expected \"ERR_IMPORT_ATTRIBUTE_UNSUPPORTED\", received undefined\n    at assertStrictEquals (file://<fixture>/harness/assert.mjs:51:15)\n    at assertStrictEquals (file://<fixture>/harness/scenario.mjs:18:10)\n    at file://<fixture>/work/main.js:20:10\n    at file://<fixture>/work/main.js:2:1\n    at <anonymous> (native)\n"
         }
       }
     },
@@ -33,7 +33,7 @@
           "code": 1,
           "signal": null,
           "stdout": "",
-          "stderr": "SyntaxError: Every import attribute is not supported\n\n"
+          "stderr": "error: SyntaxError: Every import attribute is not supported\n\n"
         }
       }
     },
@@ -45,7 +45,7 @@
           "code": 1,
           "signal": null,
           "stdout": "",
-          "stderr": "Error: mutated then\n    at file://<fixture>/work/main.js:7:11\n"
+          "stderr": "error: Error: mutated then\n    at file://<fixture>/work/main.js:7:11\n"
         }
       }
     },

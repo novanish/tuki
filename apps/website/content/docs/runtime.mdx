@@ -1,0 +1,49 @@
+---
+title: Runtime utilities
+description: Native sleep functions and access to runtime permissions.
+---
+
+Import `Tuki` from `tuki:runtime` to use runtime utilities. The same functions are
+available as named exports.
+
+```ts
+import Tuki, { sleep, sleepSync } from 'tuki:runtime';
+
+await Tuki.sleep(100);
+await sleep(25.5);
+sleepSync(10);
+```
+
+## Asynchronous sleep
+
+`Tuki.sleep(milliseconds): Promise<void>` waits using a native event-loop timer. It
+does not call JavaScript's `setTimeout` or block the runtime thread. Other JavaScript
+and native work can advance while the promise is pending. The promise resolves with
+`undefined`.
+
+A pending sleep keeps the runtime alive even when its promise is not awaited. Runtime
+shutdown, execution cancellation and worker termination discard pending asynchronous
+sleeps. Zero milliseconds schedules a timer rather than resolving synchronously.
+
+## Blocking sleep
+
+`Tuki.sleepSync(milliseconds): void` sleeps on the current runtime thread and returns
+`undefined`. JavaScript callbacks and promise jobs on that thread cannot run during
+the sleep. Other runtime threads remain independent. Use asynchronous sleep when the
+runtime must remain responsive.
+
+## Duration rules
+
+Both functions require a number. Values are not coerced from strings or objects.
+Non-number arguments cause a `TypeError`. Durations must be finite and between 0
+and 2,147,483,647 milliseconds, inclusive. Negative, non-finite and larger values cause
+a `RangeError`. Fractional milliseconds are rounded down. Negative zero is accepted
+as zero. Timer scheduling and operating-system scheduling can delay completion.
+
+Validation errors reject the promise returned by `sleep`. `sleepSync` throws them
+synchronously. Neither function requires a permission grant or the timers extension.
+
+## Permissions
+
+`Tuki.permissions` exposes the host's runtime policy. See [permissions](/docs/permissions)
+for descriptors, queries, requests and revocation.

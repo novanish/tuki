@@ -22,5 +22,5 @@ try {
     native = error.stack;
 }
 
-assert(native.includes('(native)'), native);
+assert(native.includes('JSON.parse') && native.includes('(native)'), native);
 console.log('@@TUKI_SCENARIO_COMPLETE@@');

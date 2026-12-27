@@ -84,13 +84,46 @@ pub fn os_information(ctx: Ctx<'_>) -> Result<Vec<String>> {
         "os-release",
         "os_information",
     )?;
+    information()
+        .cloned()
+        .map_err(system_error(ctx, "uv_os_uname"))
+}
+
+fn information() -> io::Result<&'static Vec<String>> {
     // These values describe the running kernel and do not change during a process.
     static INFORMATION: OnceLock<Vec<String>> = OnceLock::new();
     if let Some(info) = INFORMATION.get() {
-        return Ok(info.clone());
+        return Ok(info);
     }
-    let info = platform::information().map_err(system_error(ctx, "uv_os_uname"))?;
-    Ok(INFORMATION.get_or_init(|| info).clone())
+    let info = platform::information()?;
+    Ok(INFORMATION.get_or_init(|| info))
+}
+
+// Terminal detection returns a capability level, never the protected OS release.
+#[op]
+pub fn console_windows_color_depth() -> u32 {
+    if cfg!(windows)
+        && let Ok(info) = information()
+    {
+        let mut release = info[2].split('.');
+        let major = release
+            .next()
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        let build = release
+            .nth(1)
+            .and_then(|part| part.parse::<u32>().ok())
+            .unwrap_or(0);
+        if major >= 10 {
+            if build >= 14931 {
+                return 24;
+            }
+            if build >= 10586 {
+                return 8;
+            }
+        }
+    }
+    4
 }
 
 #[op]

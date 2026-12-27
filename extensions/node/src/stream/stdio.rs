@@ -304,7 +304,7 @@ mod platform {
         result
     }
 
-    fn read_ready(fd: OwnedFd, cancelled: UnixStream, size: usize) -> io::Result<Vec<u8>> {
+    fn read_ready(fd: &OwnedFd, cancelled: &UnixStream, size: usize) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; size];
         let mut descriptors = [
             libc::pollfd {
@@ -355,6 +355,7 @@ mod platform {
     }
 
     pub async fn read(fd: u32, size: usize) -> io::Result<Vec<u8>> {
+        let stdin = fd == 0;
         let fd = i32::try_from(fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
         // SAFETY: fcntl duplicates the borrowed host descriptor without changing its flags.
         let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -364,10 +365,19 @@ mod platform {
         // SAFETY: fcntl returned a new descriptor owned by this read.
         let fd = unsafe { OwnedFd::from_raw_fd(duplicate) };
         let (cancel, cancelled) = UnixStream::pair()?;
-        let worker = tokio::task::spawn_blocking(move || read_ready(fd, cancelled, size));
+        let (input_guard, input_cancelled) = tuki_core::terminal_input::ReadCancellation::pair();
+        let worker = tokio::task::spawn_blocking(move || {
+            let operation = || read_ready(&fd, &cancelled, size);
+            if stdin {
+                tuki_core::terminal_input::read_cancellable(&input_cancelled, operation)
+            } else {
+                operation()
+            }
+        });
         let result = worker.await.map_err(io::Error::other)?;
         // Dropping this future also drops cancel and wakes a still-pending worker.
         drop(cancel);
+        drop(input_guard);
         result
     }
 }
@@ -547,15 +557,24 @@ mod platform {
 
     pub async fn read(fd: u32, size: usize) -> io::Result<Vec<u8>> {
         let (send, receive) = oneshot::channel();
+        let (input_guard, input_cancelled) = tuki_core::terminal_input::ReadCancellation::pair();
         let worker = thread::Builder::new()
             .name("tuki-stdin".into())
             .spawn(move || {
-                let _ = send.send(read_once(fd, size));
+                let result = if fd == 0 {
+                    tuki_core::terminal_input::read_cancellable(&input_cancelled, || {
+                        read_once(fd, size)
+                    })
+                } else {
+                    read_once(fd, size)
+                };
+                let _ = send.send(result);
             })?;
         let mut worker = Worker(Some(worker));
         let result = receive
             .await
             .map_err(|_| io::Error::other("stdin worker stopped"))?;
+        drop(input_guard);
         if let Some(worker) = worker.0.take() {
             let _ = worker.join();
         }

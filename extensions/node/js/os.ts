@@ -89,10 +89,9 @@ export function uptime() {
     return checked(osUptime);
 }
 
-let information: [string, string, string, string];
-
 function info() {
-    return (information ??= checked(osInformation));
+    // Native data is cached, but each call must recheck the live system policy.
+    return checked(osInformation);
 }
 
 export function type() {

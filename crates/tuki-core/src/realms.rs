@@ -45,11 +45,20 @@ pub fn create<'js>(ctx: Ctx<'js>) -> Result<Vec<Value<'js>>> {
     let context = Realm::initialize_host_defined_realm(vm, None, None)
         .map_err(|error| Error::from_throw(ctx, error))?;
     let realm = context.realm().expect("initialized realm has a realm");
+    let configure = crate::state::with_state(ctx, |state| {
+        if let Ok(limit) = state.get::<crate::permissions::ErrorStackTraceLimit>() {
+            let constructor =
+                Object::from_raw(ctx, realm.intrinsics().error_constructor(vm).upcast());
+            constructor.set("stackTraceLimit", limit.0 as f64)?;
+        }
+        Ok(())
+    });
     let global = Object::from_raw(ctx, realm.global_object()).as_value();
     // Root the realm before popping the initial context.
     let root = api::CellRoot::new(realm);
     vm.pop_execution_context();
     drop(context);
+    configure?;
     let handle = NativeFunction::create_anonymous(
         vm,
         RealmCapture(realm),

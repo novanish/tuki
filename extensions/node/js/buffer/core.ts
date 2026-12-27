@@ -23,6 +23,7 @@
 // The native bindings of src/node_buffer.cc are implemented below over Tuki's encoders.
 import { nodeEncode, nodeDecode, utf8ByteLength, validateBytes } from 'tuki:encoding/ops';
 import { primordials } from 'tuki:core/primordials';
+import { internalEnvironment } from 'tuki:node/environment';
 import { captureStackFrames, commonjsBuiltin } from 'tuki:core/ops';
 import { byteLengthOf, nativeBytes, isArrayBuffer, isUint8Array } from 'tuki:encoding/bytes';
 import { atob, btoa, TextEncoder } from 'tuki:encoding/mod';
@@ -742,8 +743,10 @@ function pendingDeprecation() {
 
     return (
         ArrayPrototypeIncludes(processObject.execArgv, '--pending-deprecation') ||
-        primordials.ObjectGetOwnPropertyDescriptor(processObject.env, 'NODE_PENDING_DEPRECATION')
-            ?.value === '1'
+        primordials.ObjectGetOwnPropertyDescriptor(
+            internalEnvironment(),
+            'NODE_PENDING_DEPRECATION',
+        )?.value === '1'
     );
 }
 

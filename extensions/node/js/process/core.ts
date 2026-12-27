@@ -177,6 +177,9 @@ function invalidEnvDescriptor(message: string) {
     return codedError(TypeError, 'ERR_INVALID_OBJECT_DEFINE_PROPERTY', `'process.env' ${message}`);
 }
 
+let internalEnvironmentView: Record<string, string>;
+let consumeEnvironmentEntry: (name: string) => string | undefined;
+
 function createEnv(entries: [string, string][]) {
     const restricted = processPermissionsEnabled();
     const target: Record<string, string> = {};
@@ -299,7 +302,57 @@ function createEnv(entries: [string, string][]) {
     // A hostile Object.prototype must not supply an inherited Proxy trap
     // that receives the unfiltered environment target.
     primordials.ObjectSetPrototypeOf(handlers, null);
+    // Own data properties only. Inherited getters must never receive the trusted
+    // view as a receiver, even after application code mutates Object.prototype.
+    const internalHandlers: ProxyHandler<Record<string, string>> = {
+        get(_target, property) {
+            return ReflectGetOwnPropertyDescriptor(storage, key(property))?.value;
+        },
+        has(_target, property) {
+            return ReflectGetOwnPropertyDescriptor(storage, key(property)) !== undefined;
+        },
+        ownKeys() {
+            return ReflectOwnKeys(storage);
+        },
+        getOwnPropertyDescriptor(_target, property) {
+            const descriptor = ReflectGetOwnPropertyDescriptor(storage, key(property));
+            if (descriptor === undefined) return undefined;
+            return {
+                __proto__: null,
+                value: descriptor.value,
+                configurable: true,
+                enumerable: true,
+            };
+        },
+        set: () => false,
+        defineProperty: () => false,
+        deleteProperty: () => false,
+        preventExtensions: () => false,
+        setPrototypeOf: () => false,
+    };
+    primordials.ObjectSetPrototypeOf(internalHandlers, null);
+    internalEnvironmentView = new Proxy(primordials.ObjectCreate(null), internalHandlers);
+    consumeEnvironmentEntry = (property) => {
+        const name = key(property);
+        const value = ReflectGetOwnPropertyDescriptor(storage, name)?.value;
+        ReflectDeleteProperty(storage, name);
+        if (names !== undefined) {
+            MapPrototypeDelete(names, StringPrototypeToUpperCase(property));
+        }
+        return value;
+    };
     return new Proxy(target, handlers);
+}
+
+// Private module export only. Never attach this accessor or its result to process
+// or pass it to application-provided callbacks or mutable public methods.
+export function internalEnvironment(): Record<string, string> {
+    return internalEnvironmentView;
+}
+
+// Bootstrap consumes transport handshakes without exposing a writable trusted view.
+export function consumeInternalEnvironment(name: string): string | undefined {
+    return consumeEnvironmentEntry(name);
 }
 
 export const argv = nativeConfig.argv;
@@ -550,7 +603,7 @@ setWarningEmitter(emitWarning);
 
 function printWarning(warning: any): void {
     if (
-        optionalEnv('NODE_NO_WARNINGS') === '1' ||
+        ReflectGetOwnPropertyDescriptor(internalEnvironment(), 'NODE_NO_WARNINGS')?.value === '1' ||
         ArrayPrototypeIncludes(execArgv, '--no-warnings')
     )
         return;

@@ -2,7 +2,9 @@
 
 pub use tuki_core::module_loader::syntax::eval_has_module_syntax;
 pub use tuki_core::runtime::tuki::{FetchRequestBody, FetchResponseBody, RuntimeBuilder, Tuki};
-pub use tuki_core::{engine, error, http, module_loader, permissions, types, version, vfs};
+pub use tuki_core::{
+    engine, error, http, module_loader, permissions, stdio, terminal_input, types, version, vfs,
+};
 
 #[cfg(feature = "node")]
 pub use tuki_node::{
@@ -116,11 +118,15 @@ fn build_worker(
     initial: tuki_workers::WorkerInitialState,
     context: tuki_workers::WorkerContext,
 ) -> Result<Tuki, error::TukiError> {
+    let warning_formatter = context.warning_formatter();
     let builder = builder()
         .sloppy_imports(context.sloppy_imports())
         .tsconfig_path(context.tsconfig_path())
         .vfs(context.vfs())
         .permissions(context.permissions())
+        .permission_stack_trace_limit(context.permission_stack_trace_limit())
+        .stack_trace_limit(context.stack_trace_limit())
+        .state(tuki_core::permissions::WorkerIdentity(context.worker_id()))
         .state(context);
     #[cfg(feature = "node")]
     let builder = if let Some(initial) = initial {
@@ -137,5 +143,10 @@ fn build_worker(
             "Unsupported worker initial state".into(),
         ));
     }
+    let builder = if let Some(formatter) = warning_formatter {
+        builder.state(formatter)
+    } else {
+        builder
+    };
     builder.build()
 }

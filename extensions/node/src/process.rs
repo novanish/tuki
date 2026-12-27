@@ -37,7 +37,13 @@ impl ProcessConfig {
         self.env
             .iter()
             .rev()
-            .find(|(key, _)| key == name)
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case(name)
+                } else {
+                    key == name
+                }
+            })
             .map(|(_, value)| value.as_str())
     }
 }
@@ -195,9 +201,14 @@ pub fn process_env_allowed(ctx: Ctx<'_>, name: String) -> Result<bool> {
         .is_ok_and(|descriptor| container.query(&descriptor).granted()))
 }
 
-#[tuki_core::op(permissions(env(name)))]
-pub fn process_check_env(name: String) {
-    let _ = name;
+#[tuki_core::op]
+pub fn process_check_env(ctx: Ctx<'_>, name: String) -> Result<()> {
+    tuki_core::permissions::check_resource(
+        ctx,
+        tuki_core::permissions::PermissionKind::Env,
+        &name,
+        "process.env",
+    )
 }
 
 fn node_scope(scope: &str) -> &'static [tuki_core::permissions::PermissionKind] {
@@ -794,8 +805,14 @@ fn send_signal(_: i32, _: i32) -> std::io::Result<()> {
 
 #[tuki_core::op]
 pub fn process_print_warning(ctx: Ctx<'_>, message: String) {
+    write_warning(ctx, &message);
+}
+
+fn write_warning(ctx: Ctx<'_>, message: &str) {
     use std::io::Write;
 
+    let message = tuki_core::stdio::warning_formatter(ctx)
+        .map_or_else(|| message.to_owned(), |formatter| formatter.format(message));
     if let Some(redirect) = tuki_core::stdio::redirected(ctx) {
         redirect.write(
             tuki_core::stdio::StdioStream::Stderr,
@@ -809,6 +826,15 @@ pub fn process_print_warning(ctx: Ctx<'_>, message: String) {
     let _ = stderr.write_all(message.as_bytes());
     let _ = stderr.write_all(b"\n");
     let _ = stderr.flush();
+}
+
+#[tuki_core::op]
+pub fn process_print_diagnostic(ctx: Ctx<'_>, message: String) -> bool {
+    if tuki_core::stdio::warning_formatter(ctx).is_none() {
+        return false;
+    }
+    write_warning(ctx, &message);
+    true
 }
 
 #[tuki_core::op]

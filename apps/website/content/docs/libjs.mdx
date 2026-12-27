@@ -186,8 +186,8 @@ See [runtime testing](/docs/runtime-testing).
   so the error has no `ERR_IMPORT_ATTRIBUTE_UNSUPPORTED` code. Affected tests:
   `modules/json/attributes-are-checked-before-cached-modules-and-on-static-imports` and
   the differential test `node-package-resolution-and-json-behavior-matches`.
-- Simple built-ins such as `JSON.parse` run without an execution context, so a stack has
-  no native frame for them. Affected test:
+- Simple built-ins such as `JSON.parse` run without an execution context, so a stack
+  records an anonymous native frame instead of the function name. Affected test:
   `modules/esm/mapped-error-stacks-preserve-names-native-frames-and-original-lines`.
 - After an `await` resumes, a stack can list the async function twice instead of V8's
   `at async caller` frame.

@@ -31,6 +31,32 @@ impl StdioStream {
 
 type Sink = dyn Fn(StdioStream, &[u8]) + Send + Sync;
 
+/// Host presentation for native runtime warnings. Messages and JavaScript errors
+/// remain plain text; the formatted result is written only to the output sink.
+#[derive(Clone)]
+pub struct WarningFormatter(Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl WarningFormatter {
+    pub fn new(format: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self(Arc::new(format))
+    }
+
+    pub fn format(&self, message: &str) -> String {
+        (self.0)(message)
+    }
+}
+
+pub fn warning_formatter(ctx: Ctx<'_>) -> Option<WarningFormatter> {
+    state::with_state(ctx, |state| {
+        Ok(state
+            .get::<WarningFormatter>()
+            .ok()
+            .map(|formatter| formatter.clone()))
+    })
+    .ok()
+    .flatten()
+}
+
 /// Receives everything the runtime writes to standard output or error.
 #[derive(Clone)]
 pub struct StdioRedirect(Arc<Sink>);

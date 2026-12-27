@@ -16,7 +16,7 @@ use base64::{
     Engine,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use libjs_sys::libjs_rust::api::{self, ErrorDataCell, Gc};
+use libjs_sys::libjs_rust::api;
 use oxc_sourcemap::SourceMap;
 use tuki_url_native::Url;
 
@@ -126,13 +126,20 @@ struct ExternalMap {
     vfs: Option<std::sync::Arc<crate::vfs::Vfs>>,
     line_lengths: Vec<u32>,
     decoded: OnceCell<Option<DecodedMap>>,
+    permissions: crate::permissions::PermissionsContainer,
 }
 
 impl ExternalMap {
     fn decoded(&self, identity: &str) -> Option<&DecodedMap> {
+        // Error formatting cannot acquire new capabilities or recursively prompt.
+        // Check even cached maps, since findSourceMap exposes their payloads.
+        if !linked_map_allowed(&self.permissions, identity, &self.url) {
+            return None;
+        }
         self.decoded
             .get_or_init(|| {
-                let json = linked_map_json(self.vfs.as_deref(), identity, &self.url)?;
+                let json =
+                    linked_map_json(self.vfs.as_deref(), &self.permissions, identity, &self.url)?;
                 let prepared = SourceMap::from_json_string(&json)
                     .ok()
                     .map(|map| PreparedMap::new(map.into_owned()));
@@ -211,7 +218,31 @@ fn is_under_node_modules(identity: &str) -> bool {
 
 /// Read the map that `url` links to from the module at `identity`. Like Node, only
 /// `data:` URLs and relative file references are supported.
-fn linked_map_json(vfs: Option<&crate::vfs::Vfs>, identity: &str, url: &str) -> Option<String> {
+fn linked_map_allowed(
+    permissions: &crate::permissions::PermissionsContainer,
+    identity: &str,
+    url: &str,
+) -> bool {
+    use crate::permissions::{PermissionDescriptor, PermissionKind};
+    if Url::parse(url, None).is_ok_and(|url| url.protocol() == "data:") {
+        return true;
+    }
+    let descriptor = Url::parse(url, Some(identity))
+        .ok()
+        .and_then(|url| identity::file_path(url.as_str()).ok())
+        .and_then(|path| {
+            path.to_str()
+                .and_then(|path| PermissionDescriptor::new(PermissionKind::Read, path).ok())
+        });
+    descriptor.is_some_and(|descriptor| permissions.query(&descriptor).granted())
+}
+
+fn linked_map_json(
+    vfs: Option<&crate::vfs::Vfs>,
+    permissions: &crate::permissions::PermissionsContainer,
+    identity: &str,
+    url: &str,
+) -> Option<String> {
     if let Ok(absolute) = Url::parse(url, None) {
         if absolute.protocol() != "data:" {
             return None;
@@ -224,6 +255,14 @@ fn linked_map_json(vfs: Option<&crate::vfs::Vfs>, identity: &str, url: &str) -> 
 
     let map_url = Url::parse(url, Some(identity)).ok()?;
     let path = identity::file_path(map_url.as_str()).ok()?;
+    let _gate = permissions.is_enabled().then(|| {
+        crate::permissions::PATH_GATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    });
+    if !linked_map_allowed(permissions, identity, url) {
+        return None;
+    }
     let data = crate::vfs::read_to_string(vfs, &path).ok()?;
 
     absolute_sources(map_url.as_str(), &data)
@@ -393,7 +432,13 @@ impl SourceMapState {
             .prepared(file, self.support.get())?
             .lookup(line - 1, column - 1)?;
 
-        Some((source.to_owned(), line + 1, column + 1))
+        let source = if matches!(record, MapRecord::Embedded { .. }) {
+            stable_builtin_source(file, source)
+        } else {
+            source.to_owned()
+        };
+
+        Some((source, line + 1, column + 1))
     }
 
     fn next_id(&self) -> u32 {
@@ -403,6 +448,32 @@ impl SourceMapState {
 
         id
     }
+}
+
+fn stable_builtin_source(identity: &str, source: &str) -> String {
+    if source.starts_with("ext:") {
+        return source.to_owned();
+    }
+    let normalized = source.replace('\\', "/");
+    if let Some((_, path)) = normalized.rsplit_once("/extensions/")
+        && let Some((extension, path)) = path.split_once("/js/")
+    {
+        return format!("ext:{extension}/{path}");
+    }
+    if let Some((_, path)) = normalized.rsplit_once("/crates/tuki-core/src/js/") {
+        return format!("ext:{path}");
+    }
+
+    let owner = identity
+        .strip_prefix("tuki:")
+        .unwrap_or(identity)
+        .split('/')
+        .next()
+        .unwrap_or("builtin");
+    let path = normalized
+        .rsplit_once("/js/")
+        .map_or(normalized.as_str(), |(_, path)| path);
+    format!("ext:{owner}/{path}")
 }
 
 /// Registration entrypoints for the current runtime's source maps.
@@ -488,6 +559,7 @@ impl SourceMaps {
                     vfs: crate::vfs::current(ctx)?,
                     line_lengths: line_lengths(content),
                     decoded: OnceCell::new(),
+                    permissions: crate::permissions::current(ctx)?,
                 };
 
                 maps.insert(
@@ -585,16 +657,21 @@ fn saved_frames<'js>(
     limit: usize,
 ) -> Result<Object<'js>> {
     let state = host::source_maps(ctx)?;
-    let frames = error_data
-        .script_visible_traceback()
+    let traceback = error_data.script_visible_traceback();
+    let frames = traceback
         .iter()
+        .enumerate()
         // `skip` counts the VM's stack frames, so it applies before the filter below.
         .skip(skip)
-        // The execution context that the host pushes to evaluate a module or call a
-        // callback has neither a source range nor a name. It is not a call frame.
-        .filter(|frame| frame.cached_source_range.is_some() || !frame.function_name.is_empty())
+        // Only the outermost host context is not a call frame. Some native
+        // functions have no saved name, but their frames must still count.
+        .filter(|(index, frame)| {
+            index + 1 < traceback.len()
+                || frame.cached_source_range.is_some()
+                || !frame.function_name.is_empty()
+        })
         .take(limit)
-        .map(|frame| {
+        .map(|(_, frame)| {
             let (filename, line, column) = frame.source_position();
             let name = api::Utf16View::of_string(&frame.function_name).to_utf8();
 
@@ -633,6 +710,9 @@ pub(crate) fn capture_frames<'js>(
     limit: usize,
 ) -> Result<Object<'js>> {
     let vm = ctx.vm();
+    if limit == 0 {
+        return frames_object(ctx, std::iter::empty());
+    }
     let target = constructor
         .as_function()
         .map(|function| function.raw())
@@ -656,10 +736,47 @@ pub(crate) fn capture_frames<'js>(
         ControlFlow::Continue(())
     });
 
-    let skip = found.unwrap_or(2);
-    let cell: Gc<ErrorDataCell> = ErrorDataCell::capture_whole_stack(vm);
-
-    saved_frames(ctx, cell.error_data(), skip, limit)
+    let skip = if constructor.as_function().is_some() {
+        let Some(skip) = found else {
+            return frames_object(ctx, std::iter::empty());
+        };
+        skip
+    } else {
+        2
+    };
+    let state = host::source_maps(ctx)?;
+    let mut depth = 0;
+    let mut frames = Vec::new();
+    vm.for_each_stack_frame_top_to_bottom(|frame| {
+        depth += 1;
+        if depth <= skip || !vm.realm_may_see_frame(vm.current_realm(), &frame) {
+            return ControlFlow::Continue(());
+        }
+        let range = frame.source_range();
+        if frame.function.is_none() && range.is_none() {
+            return ControlFlow::Continue(());
+        }
+        let name = frame
+            .function
+            .map(|function| api::Utf16View::of_string(&function.name_for_call_stack()).to_utf8())
+            .unwrap_or_default();
+        let captured = match range {
+            Some(range) => state.frame(
+                &name,
+                &api::Utf16View::of_string(range.filename()).to_utf8(),
+                range.start.line,
+                range.start.column,
+            ),
+            None => state.frame(&name, "", 0, 0),
+        };
+        frames.push(captured);
+        if frames.len() == limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    frames_object(ctx, frames.into_iter())
 }
 
 /// Map unmapped frames through registered source maps. Unmapped positions stay unchanged.
@@ -701,34 +818,60 @@ pub(crate) fn map_frames<'js>(ctx: Ctx<'js>, frames: Object<'js>) -> Result<Obje
 /// consulting Error.prepareStackTrace.
 pub(crate) fn permission_frames(ctx: Ctx<'_>) -> Result<Vec<tuki_permissions::PermissionFrame>> {
     let state = host::source_maps(ctx)?;
-    let cell: Gc<ErrorDataCell> = ErrorDataCell::capture_whole_stack(ctx.vm());
-    Ok(cell
-        .error_data()
-        .script_visible_traceback()
-        .iter()
-        .filter(|frame| frame.cached_source_range.is_some())
-        .take(32)
-        .map(|frame| {
-            let (filename, line, column) = frame.source_position();
-            let name = api::Utf16View::of_string(&frame.function_name).to_utf8();
-            let frame = state.frame(&name, &filename.to_utf8(), line, column);
-            let mapped = frame
-                .file
-                .as_deref()
-                .zip(frame.position)
-                .and_then(|(file, (line, column))| state.map(file, line, column));
-            let (file, position) = match mapped {
-                Some((file, line, column)) => (Some(file), Some((line, column))),
-                None => (frame.file, frame.position),
-            };
-            tuki_permissions::PermissionFrame {
-                file,
-                function: frame.name,
-                line: position.map(|(line, _)| line),
-                column: position.map(|(_, column)| column),
-            }
-        })
-        .collect())
+    let limit = crate::state::with_state(ctx, |state| {
+        Ok(state
+            .get::<crate::permissions::PermissionStackTraceLimit>()
+            .map(|limit| limit.0)
+            .unwrap_or(10))
+    })?;
+    let mut frames = Vec::new();
+    if limit == 0 {
+        return Ok(frames);
+    }
+
+    ctx.vm().for_each_stack_frame_top_to_bottom(|frame| {
+        let Some(range) = frame.source_range() else {
+            return ControlFlow::Continue(());
+        };
+        let filename = api::Utf16View::of_string(range.filename()).to_utf8();
+        // Permission metadata must retain user call sites before applying its limit.
+        // Internal frames are still available through ordinary error diagnostics.
+        if (filename.starts_with("tuki:") && !filename.starts_with(crate::realms::SCRIPT_PREFIX))
+            || filename.starts_with("node:")
+        {
+            return ControlFlow::Continue(());
+        }
+        let name = frame
+            .function
+            .map(|function| api::Utf16View::of_string(&function.name_for_call_stack()).to_utf8());
+        let frame = state.frame(
+            name.as_deref().unwrap_or(""),
+            &filename,
+            range.start.line,
+            range.start.column,
+        );
+        let mapped = frame
+            .file
+            .as_deref()
+            .zip(frame.position)
+            .and_then(|(file, (line, column))| state.map(file, line, column));
+        let (file, position) = match mapped {
+            Some((file, line, column)) => (Some(file), Some((line, column))),
+            None => (frame.file, frame.position),
+        };
+        frames.push(tuki_permissions::PermissionFrame {
+            file,
+            function: frame.name,
+            line: position.map(|(line, _)| line),
+            column: position.map(|(_, column)| column),
+        });
+        if frames.len() == limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    Ok(frames)
 }
 
 pub(crate) fn new_state() -> Rc<SourceMapState> {

@@ -2,7 +2,6 @@ import { primordials } from 'tuki:core/primordials';
 import { Stdin, StdioOutput } from 'tuki:node-stream/stdio';
 import { ttyIsatty, ttySize, ttyRawMode, ttyWatchSize, stdioCancel } from 'tuki:node-stream/ops';
 import { codedError, invalidArgType, outOfRange, rethrowUvException } from 'tuki:node/errors';
-import { env as processEnv } from 'tuki:node/process-core';
 import { queueNextTick } from 'tuki:node/ops';
 import { getColorDepth, hasColors } from 'tuki:node/tty-color';
 
@@ -123,7 +122,7 @@ export class WriteStream extends StdioOutput {
         return [this.#columns, this.#rows];
     }
 
-    getColorDepth(env = processEnv): number {
+    getColorDepth(env?: Record<string, string | undefined>): number {
         return getColorDepth(env);
     }
 

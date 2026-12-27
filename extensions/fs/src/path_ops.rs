@@ -953,7 +953,28 @@ fn check_path_permissions(
         PathAccess::{Entry, Follow},
         PermissionKind::*,
     };
-    let mut check = |kind, path, mode| access.check_path(ctx, kind, path, mode, "fs");
+    let api = match operation {
+        STAT => "node:fs.stat",
+        LSTAT => "node:fs.lstat",
+        READDIR => "node:fs.readdir",
+        MKDIR => "node:fs.mkdir",
+        REALPATH => "node:fs.realpath",
+        READLINK => "node:fs.readlink",
+        MKDTEMP => "node:fs.mkdtemp",
+        ACCESS => "node:fs.access",
+        RENAME => "node:fs.rename",
+        COPYFILE => "node:fs.copyFile",
+        UNLINK => "node:fs.unlink",
+        RMDIR => "node:fs.rmdir",
+        RM => "node:fs.rm",
+        TRUNCATE => "node:fs.truncate",
+        CHMOD => "node:fs.chmod",
+        LINK => "node:fs.link",
+        SYMLINK => "node:fs.symlink",
+        CHOWN => "node:fs.chown",
+        _ => "node:fs",
+    };
+    let mut check = |kind, path, mode| access.check_path(ctx, kind, path, mode, api);
     match operation {
         STAT | READDIR | REALPATH => check(Read, path, Follow),
         LSTAT | READLINK => check(Read, path, Entry),

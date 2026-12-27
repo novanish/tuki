@@ -1,5 +1,8 @@
 import type { PermissionStatus } from './mod';
 
+export function sleepAsync(milliseconds: number): Promise<void>;
+export function sleepSync(milliseconds: number): void;
+
 export function queryPermission(name: string, resource?: string): PermissionStatus;
 export function requestPermission(name: string, resource?: string): PermissionStatus;
 export function revokePermission(name: string, resource?: string): PermissionStatus;

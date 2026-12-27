@@ -1,7 +1,11 @@
 import { primordials } from 'tuki:core/primordials';
 import { capture, inContext } from 'tuki:core/async_context';
 import type { Context } from 'tuki:core/async_context';
-import process, { installProcessIpc, closeProcessIpc } from 'tuki:node/process-core';
+import process, {
+    installProcessIpc,
+    closeProcessIpc,
+    consumeInternalEnvironment,
+} from 'tuki:node/process-core';
 import { bufferFrom, bufferToString, fromBytes } from 'tuki:node/buffer';
 import {
     ipcRead,
@@ -207,12 +211,8 @@ export class Channel {
 }
 
 export function attachParent(handle: unknown): void {
-    const serialization = primordials.ObjectGetOwnPropertyDescriptor(
-        process.env,
-        'TUKI_IPC_SERIALIZATION',
-    )?.value;
+    const serialization = consumeInternalEnvironment('TUKI_IPC_SERIALIZATION');
     const advanced = serialization === 'advanced';
-    if (serialization !== undefined) delete process.env.TUKI_IPC_SERIALIZATION;
     const channel = new Channel(handle, process, noop, closeProcessIpc, advanced);
     installProcessIpc(channel);
     // Child IPC is initially unreferenced, as in Node. A message or disconnect
