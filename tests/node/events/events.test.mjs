@@ -452,3 +452,63 @@ test('listenerCount and getEventListeners accept EventTargets', () => {
     assertThrows(() => listenerCount({}, 'ping'), { code: 'ERR_INVALID_ARG_TYPE' });
     assertThrows(() => getEventListeners({}, 'ping'), { code: 'ERR_INVALID_ARG_TYPE' });
 });
+
+test('on applies backpressure only to buffered events at strict watermarks', async () => {
+    const emitter = new EventEmitter();
+    const calls = [];
+    emitter.pause = () => calls.push('pause');
+    emitter.resume = () => calls.push('resume');
+    const iterator = on(emitter, 'data', { highWaterMark: 2, lowWaterMark: 2 });
+    const first = iterator.next();
+    emitter.emit('data', 0);
+    emitter.emit('data', 1);
+    emitter.emit('data', 2);
+    equal(calls.length, 0);
+    emitter.emit('data', 3);
+    emitter.emit('data', 4);
+    equal(calls.join(), 'pause');
+    equal((await first).value[0], 0);
+    equal((await iterator.next()).value[0], 1);
+    equal((await iterator.next()).value[0], 2);
+    equal(calls.join(), 'pause');
+    equal((await iterator.next()).value[0], 3);
+    equal(calls.join(), 'pause,resume');
+    equal((await iterator.next()).value[0], 4);
+    equal(calls.join(), 'pause,resume');
+    await iterator.return();
+    equal(emitter.listenerCount('data'), 0);
+    equal(emitter.listenerCount('error'), 0);
+});
+
+test('on accepts legacy watermarks and stops resuming a closed emitter', async () => {
+    const emitter = new EventEmitter();
+    const calls = [];
+    emitter.pause = () => calls.push('pause');
+    emitter.resume = () => calls.push('resume');
+    const iterator = on(emitter, 'data', {
+        highWatermark: 1,
+        lowWatermark: 2,
+        close: ['end'],
+    });
+    emitter.emit('data', 1);
+    emitter.emit('data', 2);
+    equal((await iterator.next()).value[0], 1);
+    equal(calls.join(), 'pause,resume');
+    emitter.emit('data', 3);
+    emitter.emit('end');
+    equal((await iterator.next()).value[0], 2);
+    equal((await iterator.next()).value[0], 3);
+    assert((await iterator.next()).done);
+    equal(calls.join(), 'pause,resume,pause');
+    equal(emitter.listenerCount('end'), 0);
+});
+
+test('on validates watermarks before registering listeners', () => {
+    const emitter = new EventEmitter();
+    assertThrows(() => on(emitter, 'data', { highWaterMark: 0 }), { code: 'ERR_OUT_OF_RANGE' });
+    assertThrows(() => on(emitter, 'data', { lowWaterMark: '1' }), {
+        code: 'ERR_INVALID_ARG_TYPE',
+    });
+    equal(emitter.listenerCount('data'), 0);
+    equal(emitter.listenerCount('error'), 0);
+});
