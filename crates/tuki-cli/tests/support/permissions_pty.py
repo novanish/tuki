@@ -22,8 +22,12 @@ CONPTY_REDRAW = re.compile(rb"\x1b\[(?:\?25[hl]|[0-9;]*[HKm]|[0-9;]+[CG])")
 
 def conpty_text(data):
     # Keep other controls (especially ED 2) visible to the injection test.
-    data = re.sub(rb">(?=\x1b\[(?:K|0K|\d+;\d+H|\?25h))", b"> ", data)
     return CONPTY_REDRAW.sub(b"", data)
+
+
+def conpty_marker(marker):
+    # Blank cells at the end of a row need not be transmitted at all.
+    return marker.rstrip(b" ") if marker in (b"> ", PROMPT) else marker
 
 
 class ConptyOutput(unittest.TestCase):
@@ -31,8 +35,10 @@ class ConptyOutput(unittest.TestCase):
         output = b"\x1b[?25l>\x1b[K\r\n\x1b[K\x1b[2;3H\x1b[?25h"
         for split in range(len(output) + 1):
             pending = conpty_text(output[:split])
-            self.assertEqual(conpty_text(pending + output[split:]), b"> \r\n")
-        self.assertEqual(conpty_text(b"[y/A/n/N] >\x1b[?25h"), PROMPT)
+            self.assertEqual(conpty_text(pending + output[split:]), b">\r\n")
+        self.assertEqual(conpty_text(b"[y/A/n/N] >\x1b[?25h"), conpty_marker(PROMPT))
+        self.assertEqual(conpty_marker(b"> "), b">")
+        self.assertEqual(conpty_marker(b"other "), b"other ")
         self.assertEqual(conpty_text(b"\r\n\x1b[?25l42\x1b[K\r\n"), b"\r\n42\r\n")
         self.assertEqual(conpty_text(b"evil\x1b[2J"), b"evil\x1b[2J")
 
@@ -66,6 +72,8 @@ class Terminal:
             self.output.put(None)
 
     def until(self, marker):
+        if os.name == "nt":
+            marker = conpty_marker(marker)
         deadline = time.monotonic() + 15
         while marker not in self.pending:
             remaining = deadline - time.monotonic()
@@ -283,7 +291,7 @@ class Permissions(unittest.TestCase):
                 terminal.until(b"> ")
                 if decision in [b"A", b"N"]:
                     terminal.write(b"try { process.env.TUKI_PERMISSION_NEXT } catch {} ; console.log('DONE')\r")
-                    self.assertNotIn(PROMPT, terminal.until(b"\r\nDONE\r\n"))
+                    self.assertNotIn(PROMPT.rstrip(), terminal.until(b"\r\nDONE\r\n"))
                     terminal.until(b"> ")
                 else:
                     terminal.write(b"process.env.TUKI_PERMISSION_NEXT\r")
@@ -335,10 +343,13 @@ class Permissions(unittest.TestCase):
         terminal.write(b"var worker = new (require('node:worker_threads').Worker)(`const {parentPort}=require('node:worker_threads'); parentPort.on('message',()=>process.env.TUKI_WORKER_PROMPT)`, {eval:true,env:{}}); worker.on('error',()=>{}); console.log('WORKER_CREATED')\r")
         terminal.until(b"\r\nWORKER_CREATED\r\n")
         terminal.until(b"> ")
-        terminal.write(b"var controlServer = require('node:net').createServer(async socket => { socket.end(); await worker.terminate(); controlServer.close(); console.log('WORKER_STOPPED'); }); controlServer.listen(0,'127.0.0.1',()=>console.log('CONTROL_'+'PORT='+controlServer.address().port))\r")
+        terminal.write(b"var requested = false; var controlServer = require('node:net').createServer(async socket => { socket.end(); if (!requested) { requested = true; worker.postMessage('prompt'); return; } await worker.terminate(); controlServer.close(); console.log('WORKER_STOPPED'); }); controlServer.listen(0,'127.0.0.1',()=>console.log('CONTROL_'+'PORT='+controlServer.address().port))\r")
         terminal.until(b"CONTROL_PORT=")
         port = int(terminal.until(b"\r\n").strip())
-        terminal.write(b"worker.postMessage('prompt'); console.log('REQUEST_SENT')\r")
+        # Trigger the worker over the socket too. Echoing a REPL command
+        # concurrently with the dialog can overwrite it in ConPTY's screen.
+        with socket.create_connection(("127.0.0.1", port), timeout=5):
+            pass
         terminal.until(PROMPT)
         # The control socket is independent of terminal input ownership. No timer
         # decides when to interrupt: the test has already observed the open prompt.
