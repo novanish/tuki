@@ -70,10 +70,9 @@ const OPEN = 1;
 const CLOSED = 2;
 const DEFAULT_RECONNECTION_TIME = 3000;
 
-function eventStreamURL(input: unknown, toUSVString: ConversionModule['toUSVString']): string {
-    const value = toUSVString(input, "Failed to construct 'EventSource': url");
+function eventStreamURL(value: string): string {
     const parsed = urlParse(value);
-    if (parsed === null) {
+    if (parsed === undefined) {
         throw new DOMException(`The URL '${value}' is invalid.`, 'SyntaxError');
     }
     const protocol = urlGet(parsed, 'protocol');
@@ -111,7 +110,7 @@ export class EventSource extends EventTarget {
         super();
         requiredArguments(arguments.length, 1, "Failed to construct 'EventSource'");
         const convert = conversions();
-        this.#url = eventStreamURL(url, convert.toUSVString);
+        const value = convert.toUSVString(url, "Failed to construct 'EventSource': url");
         const toEventSourceInit = convert.createDictionaryConverter<{ withCredentials: boolean }>(
             'EventSourceInit',
             [{ key: 'withCredentials', converter: convert.toBoolean, defaultValue: false }],
@@ -120,6 +119,7 @@ export class EventSource extends EventTarget {
             init,
             "Failed to construct 'EventSource': eventSourceInitDict",
         ).withCredentials;
+        this.#url = eventStreamURL(value);
         queueMicrotask(() => this.#connect());
     }
 
@@ -372,7 +372,7 @@ export class EventSource extends EventTarget {
 
     #origin(responseURL: string): string {
         const parsed = urlParse(responseURL);
-        return parsed === null ? '' : urlGet(parsed, 'origin');
+        return parsed === undefined ? '' : urlGet(parsed, 'origin');
     }
 }
 
