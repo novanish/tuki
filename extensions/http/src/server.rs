@@ -487,8 +487,25 @@ pub fn server_bind<'js>(
     } else {
         None
     };
-    tuki_core::permissions::check_net(ctx, &hostname, port, "server_bind")?;
-    let listener = StdListener::bind((hostname.as_str(), port))
+    tuki_core::permissions::check_net_listen(ctx, &hostname, port, "server_bind")?;
+    let policy = tuki_core::permissions::current(ctx)?;
+    let addresses = std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), port))
+        .map_err(|error| Error::message(error.to_string()))?;
+    let addresses: Vec<_> = addresses
+        .filter(|addr| {
+            tuki_core::permissions::check_resolved_net(
+                &policy,
+                tuki_core::permissions::PermissionKind::NetListen,
+                &hostname,
+                *addr,
+            )
+            .is_ok()
+        })
+        .collect();
+    if addresses.is_empty() {
+        return Err(Error::message("No permitted listen address").with_code("ERR_ACCESS_DENIED"));
+    }
+    let listener = StdListener::bind(addresses.as_slice())
         .map_err(|error| Error::message(error.to_string()))?;
     listener
         .set_nonblocking(true)

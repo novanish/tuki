@@ -210,6 +210,8 @@ fn node_scope(scope: &str) -> &'static [tuki_core::permissions::PermissionKind] 
         "addons" => &[Addons],
         "ffi" => &[Ffi],
         "net" => &[Net],
+        "net-connect" => &[NetConnect],
+        "net-listen" => &[NetListen],
         "inspector" => &[Inspector],
         _ => &[],
     }
