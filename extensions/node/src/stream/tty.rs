@@ -1,5 +1,5 @@
 //! Terminal capabilities shared by process stdio and node:tty.
-use super::stdio::IoHandle;
+use super::stdio::{IoHandle, check_host_descriptor};
 use std::{collections::HashMap, io, time::Duration};
 use tokio::sync::watch;
 use tuki_core::{
@@ -18,12 +18,13 @@ pub fn initialize(ctx: Ctx<'_>) -> Result<()> {
 }
 
 #[op]
-pub fn tty_isatty(fd: u32) -> bool {
-    platform::isatty(fd)
+pub fn tty_isatty(ctx: Ctx<'_>, fd: u32) -> bool {
+    check_host_descriptor(ctx, fd).is_ok() && platform::isatty(fd)
 }
 
 #[op]
 pub fn tty_size(ctx: Ctx<'_>, fd: u32) -> Result<Vec<u32>> {
+    check_host_descriptor(ctx, fd)?;
     platform::size(fd)
         .map(|(columns, rows)| vec![columns, rows])
         .map_err(|error| crate::uv::throw_context(ctx, &error, "getWindowSize", None, None))
@@ -31,6 +32,7 @@ pub fn tty_size(ctx: Ctx<'_>, fd: u32) -> Result<Vec<u32>> {
 
 #[op]
 pub fn tty_raw_mode(ctx: Ctx<'_>, fd: u32, enabled: bool) -> Result<()> {
+    check_host_descriptor(ctx, fd)?;
     // The state owns restoration guards; dropping it restores the original mode.
     let result = state::with_state(ctx, |state| {
         let mut modes = state.get_mut::<RawModes>()?;
@@ -57,6 +59,7 @@ pub fn tty_raw_mode(ctx: Ctx<'_>, fd: u32, enabled: bool) -> Result<()> {
 /// A resize observer is unreferenced and only exists while JS has resize listeners.
 #[op]
 pub fn tty_watch_size<'js>(ctx: Ctx<'js>, fd: u32, columns: u32, rows: u32) -> Result<Value<'js>> {
+    check_host_descriptor(ctx, fd)?;
     let (cancel, mut cancelled) = watch::channel(false);
     let (promise, task) = ops::spawn_tracked(
         ctx,

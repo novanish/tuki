@@ -117,6 +117,11 @@ directories it creates.
 
 Fetching a `file:` URL checks filesystem read permission as well.
 
+Standard input, output and error are host-provided streams. In restricted mode,
+stdio and TTY APIs cannot access arbitrary numeric OS descriptors beyond 0, 1 and
+2, even if those numbers happen to identify files or sockets in the host process.
+Use runtime-owned descriptors returned by filesystem APIs for other files.
+
 Filesystem permission does not restrict loading JavaScript, TypeScript, JSON or
 other [supported module formats](/docs/modules) through ESM import, dynamic
 `import()` or CommonJS `require()`. Do not use a read denial to hide secrets in
@@ -203,7 +208,8 @@ The following `sys` resource names are used by guarded system APIs:
 | `uid`, `gid`        | Process credentials and supplementary groups |
 | `chdir`             | `process.chdir()` (also checks read access)  |
 | `umask`             | Changing `process.umask()`                   |
-| `kill`              | `process.kill()`                             |
+| `kill`              | `process.kill()`, WASI `proc_raise`          |
+| `signal`            | Installing a process signal listener         |
 
 Changing the host process title requires category-wide `sys` permission. Not every
 piece of process metadata or system information is permission-gated.
@@ -216,6 +222,16 @@ requires category-wide `run` permission. The same distinction applies to opening
 a native library through `ffi`: an absolute library path can be checked against a
 scoped rule, while a loader-resolved name requires category-wide permission.
 Raw native pointer operations also require category-wide `ffi` permission.
+Looking up new symbols, preparing native functions and invoking a previously
+prepared function recheck the permission used to open the library. A scoped
+library grant is sufficient for these operations, but not for raw pointer access.
+Closing a library does not need a grant.
+
+Tuki rechecks authorized executable and library paths immediately before spawning
+a subprocess or opening native code, including after a host permission prompt.
+The private loopback IPC listener used by `child_process.fork()` and IPC-enabled
+spawns requires the same `run` permission as the child. It does not require a
+separate network grant.
 
 ```sh
 tuki --allow-run=/absolute/path/to/tool main.mjs
@@ -227,10 +243,22 @@ the resulting subprocess, native addon or native library can do with the host's 
 privileges. Do not grant them to untrusted code.
 
 [SQLite](/docs/storage) requires category-wide read and write permission, including
-for in-memory databases, and checks those grants during subsequent database
-operations. Enabling SQLite extension loading also requires category-wide FFI
-permission. [WASI](/docs/wasm) preopened directories require category-wide read
-and write permission.
+for read-only and in-memory databases. SQL can access other files through statements
+such as `ATTACH` and `VACUUM INTO`, so a grant for just the database file is not
+sufficient. Both the initial constructor and a later `DatabaseSync.open()` check
+the policy. Executing SQL, preparing statements, executing prepared statements and
+advancing iterators also check the live policy. Enabling SQLite extension loading
+requires category-wide FFI permission. Closing databases, statements and iterators
+remains possible after revocation.
+
+[WASI](/docs/wasm) preopened directories require category-wide read and write
+permission. Path operations and directory listings check both grants again, and
+return the WASI error `ENOTCAPABLE` if either has been revoked. WASI can use
+already-open file descriptors without obtaining broader access than they were
+opened with. Standard streams remain available for their normal I/O; in restricted
+mode, supplying a descriptor as WASI stdio does not grant directory traversal or
+additional file metadata rights. Sending a host signal using `proc_raise` requires
+`sys:kill` (CLI: `--allow-sys=kill`).
 
 ## Runtime prompts
 
@@ -620,6 +648,9 @@ hardened isolation boundary for hostile scripts or dependencies.
   streams, watches, socket connections and native handles, are not automatically closed
   by revocation or permanent denial. Filesystem descriptor metadata operations use
   the rights granted when opening the descriptor or a current category-wide grant.
+  FFI calls, SQLite operations and WASI path operations have the additional live
+  checks described above. Native code that already ran or addon callbacks that
+  were already loaded cannot be revoked or isolated using these checks.
 - Filesystem checks coordinate permission-aware Tuki operations. External filesystem
   mutations and symlink races are outside that protection. Network rules are not an
   IP firewall and do not guard against DNS rebinding.

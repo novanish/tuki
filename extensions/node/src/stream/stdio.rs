@@ -9,7 +9,7 @@ use tuki_core::{
     op, ops,
     scheduling::TaskId,
     stdio::{self, StdioStream},
-    values::{Ctx, IntoJs, NativeObject, Result, Value},
+    values::{Ctx, Error, IntoJs, NativeObject, Result, Value},
 };
 
 pub struct IoHandle {
@@ -29,6 +29,18 @@ pub fn stdio_is_terminal(ctx: Ctx<'_>, fd: u32) -> bool {
         2 => io::stderr().is_terminal(),
         _ => false,
     }
+}
+
+/// Stdio and TTY use OS descriptor numbers, unlike node:fs' runtime-owned
+/// handles. Never let restricted code guess another host descriptor.
+pub(super) fn check_host_descriptor(ctx: Ctx<'_>, fd: u32) -> Result<()> {
+    if fd > 2 && tuki_core::permissions::current(ctx)?.is_enabled() {
+        return Err(Error::message(
+            "Raw host file descriptors are not available in restricted runtimes",
+        )
+        .with_code("ERR_ACCESS_DENIED"));
+    }
+    Ok(())
 }
 
 struct WriteResult(io::Result<()>);
@@ -52,6 +64,7 @@ pub fn stdio_write<'js>(
     bytes: Bytes,
     blocking: bool,
 ) -> Result<Value<'js>> {
+    check_host_descriptor(ctx, fd)?;
     if let Some(stream) = StdioStream::from_fd(fd)
         && let Some(redirect) = stdio::redirected(ctx)
     {
@@ -98,6 +111,7 @@ pub fn stdio_write<'js>(
 
 #[op]
 pub fn stdio_read<'js>(ctx: Ctx<'js>, fd: u32, size: u32, referenced: bool) -> Result<Value<'js>> {
+    check_host_descriptor(ctx, fd)?;
     let size = size.clamp(1, 64 * 1024) as usize;
     let (cancel, mut cancelled) = watch::channel(false);
     let (promise, task) = ops::spawn_tracked(
