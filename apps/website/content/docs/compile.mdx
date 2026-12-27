@@ -8,6 +8,9 @@ runtime, your modules, the packages they import and any other files you add. You
 another machine with the same operating system and architecture and run it there. Tuki does not
 need to be installed on that machine, and the original project folder is not needed.
 
+Standalone executables do not support [permission policies](/docs/permissions) yet.
+Compilation rejects a configuration with a `permissions` section.
+
 ## Build an executable
 
 Save this as `hello.ts`:

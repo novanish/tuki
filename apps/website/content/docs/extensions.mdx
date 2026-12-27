@@ -422,7 +422,7 @@ Use `tuki_core::Tuki::new()` for the minimal engine and `tuki_runtime::builder()
   calls. Extension initializers and built-in module loaders take `Ctx<'_>` by value. See
   [the JavaScript engine](/docs/libjs).
 
-Extensions are statically linked and selected when constructing the runtime. Dynamic loading and unloading are unsupported. Package resolution, CommonJS and networking are available in the standard runtime. Extension selection is not a permissions system or a sandbox.
+Extensions are statically linked and selected when constructing the runtime. Dynamic loading and unloading are unsupported. Package resolution, CommonJS and networking are available in the standard runtime. Extension selection is not a permissions system or a sandbox. See [embedding with permissions](/docs/permissions#embedding-in-rust) for host-owned policies, custom prompters and native op checks.
 
 See [extension benchmarks](/docs/benchmarks/extension) for measurements and validation boundaries.
 

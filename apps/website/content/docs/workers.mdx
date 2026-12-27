@@ -73,6 +73,15 @@ Messages and `workerData` share `SharedArrayBuffer` memory with the receiving th
 (one created with `maxByteLength`) cannot be sent to another thread and throws a
 `DataCloneError`.
 
+## Permissions
+
+Creating either kind of worker requires `worker` permission when the permission model is
+enabled. By default, the worker inherits the parent's live policy. Use
+`unstable_permissions` in the constructor options to restrict it further.
+
+See [worker permissions](/docs/permissions#worker-permissions) for the option format,
+inheritance rules and examples.
+
 ## Transfer lists
 
 Pass an array of transferable objects to `postMessage()` or use the `{ transfer }` option. With Node worker threads, `new Worker()` also accepts a `transferList` for objects sent through `workerData`.

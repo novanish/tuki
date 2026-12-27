@@ -1,0 +1,599 @@
+---
+title: Permissions
+description: Restrict runtime capabilities using CLI flags, project policies, permission requests, worker options and Rust host policies.
+---
+
+Tuki has an opt-in permission model inspired by Deno. It lets you grant or deny access
+to resources such as files, network addresses, environment variables and native libraries.
+Permissions are owned by the runtime's host, not by a JavaScript global.
+
+Without permission flags or a `permissions` section in the project configuration, Tuki
+runs unrestricted. Enable permissions when you want to limit what your code and its
+dependencies can access. The model is experimental and is not an operating-system
+sandbox. See [security limitations](#security-limitations) before relying on a policy.
+
+## Getting started
+
+Save this file as `main.mjs`:
+
+```js
+import { readFile } from 'node:fs/promises';
+
+console.log(await readFile('./data/message.txt', 'utf8'));
+```
+
+Create `data/message.txt`, then try the following commands:
+
+```sh
+tuki --no-config -P main.mjs
+tuki --no-config --allow-read=./data --no-prompt main.mjs
+tuki --no-config --deny-read --no-prompt main.mjs
+```
+
+The first command prompts when the script attempts to read the file, provided an
+interactive terminal is available. The second grants read access to the `data` directory
+without prompting. The third rejects the read with `ERR_ACCESS_DENIED`. None of these
+commands needs to grant read access to `main.mjs` itself.
+
+## Command-line flags
+
+Pass flags before the script path, just like other runtime options. The following flags
+enable the permission model even when `--permissions` is not present.
+
+| Flag                   | Effect                                                 |
+| ---------------------- | ------------------------------------------------------ |
+| `--permissions`, `-P`  | Enable the policy. Unspecified permissions may prompt. |
+| `--allow-all`, `-A`    | Grant every category, except where explicitly denied.  |
+| `--deny-all`           | Explicitly deny every category.                        |
+| `--no-prompt`          | Deny requests for which no existing grant applies.     |
+| `--allow-<name>`       | Grant the entire named category.                       |
+| `--deny-<name>`        | Deny the entire named category.                        |
+| `--allow-<name>=value` | Grant access to a resource in that category.           |
+| `--deny-<name>=value`  | Deny access to a resource in that category.            |
+
+Use an equals sign for scoped flags. Supply multiple resources as a comma-separated
+list or repeat a flag. For example:
+
+```sh
+tuki --allow-read=./data,./config --allow-write=./output --no-prompt main.mjs
+tuki --allow-net=api.example.com:443 --allow-net=localhost:3000 main.mjs
+tuki -A --deny-read=~/secrets main.mjs
+tuki --deny-all main.mjs
+```
+
+Explicit denials take precedence over grants, regardless of flag order. In the third
+command, the deny rule still applies inside the otherwise granted filesystem read
+category. An explicit denial cannot be overridden by another allow flag or a prompt.
+Combining `--allow-all` and `--deny-all` denies everything.
+
+For unattended execution, use `--no-prompt` with the minimum grants your application
+needs. `--no-prompt` by itself enables the policy without granting any category.
+
+## Permission categories
+
+Each category has an allow flag and a deny flag. The names in the first column are
+also used in configuration and permission descriptors.
+
+| Name        | Controls                                                  | Optional resource                 |
+| ----------- | --------------------------------------------------------- | --------------------------------- |
+| `read`      | Filesystem reads, metadata, directory listing and watches | File or directory path            |
+| `write`     | Filesystem writes and mutations                           | File or directory path            |
+| `net`       | Network connections, listening sockets and DNS            | Hostname or IP, optionally a port |
+| `env`       | Reading and modifying `process.env`                       | Environment variable name         |
+| `run`       | Launching child processes                                 | Executable path                   |
+| `sys`       | Selected host information and process operations          | Operation name                    |
+| `ffi`       | Dynamic libraries and native memory access                | Library path                      |
+| `addons`    | Loading native Node-API addons                            | Addon path                        |
+| `worker`    | Creating Web Workers and Node worker threads              | None                              |
+| `import`    | Reserved for future import permission checks              | Path                              |
+| `inspector` | Reserved for future inspector connections                 | None                              |
+
+Remote imports and inspector connections are not supported. Ordinary local module
+loading is not controlled by `read` or `import`. The `worker` and `inspector` flags do
+not accept resource values.
+
+### Filesystem
+
+Read and write grants are independent. A directory rule matches that directory and
+its descendants, not arbitrary strings with the same prefix. Paths are resolved
+against the working directory for CLI flags, and against the configuration file's
+directory for rules in that file. Both support a leading `~/` for the home directory.
+
+```sh
+tuki --allow-read=./data --allow-write=./output --deny-read=./data/private main.mjs
+```
+
+Symlink targets are resolved when checking path permissions. Denials also match the
+original lexical path. Queued filesystem operations recheck authorization before
+access; this does not protect against changes by external processes.
+
+Opening a file for both reading and writing requires both permissions. Copying a
+file requires read access to its source and write access to its destination.
+Recursive directory creation also requires write permission for the missing parent
+directories it creates.
+
+Fetching a `file:` URL checks filesystem read permission as well.
+
+Filesystem permission does not restrict loading JavaScript, TypeScript, JSON or
+other [supported module formats](/docs/modules) through ESM import, dynamic
+`import()` or CommonJS `require()`. Do not use a read denial to hide secrets in
+importable files. Native addons still require the separate `addons` permission.
+
+### Network
+
+Use hostnames, IP addresses and optional port numbers, without a URL scheme or path.
+A hostname without a port matches that host on any port. Host names are matched
+case-insensitively. IPv6 addresses with a port must use brackets.
+
+```sh
+tuki --allow-net=api.example.com:443,127.0.0.1:3000 main.mjs
+tuki --allow-net='[::1]:8080' main.mjs
+tuki --allow-net=localhost main.mjs
+```
+
+Rules are specific to the named host. Wildcards and URL-based rules are not supported.
+Allowing `example.com` does not automatically allow `api.example.com` or an unrelated
+IP address.
+
+Network checks apply to HTTP requests, redirects, WebSocket connections, TCP and UDP
+operations, HTTP server binds and DNS operations. A standalone DNS lookup checks the
+hostname without a port, so a port-specific grant alone does not authorize it. UDP multicast
+membership requires category-wide network permission.
+Unix domain sockets require category-wide network permission and filesystem access
+to the socket path (read for connecting, write for binding).
+
+Network rules authorize the host and port supplied to the checked operation. They do
+not implement a packet firewall or defend against DNS rebinding.
+
+### Environment and system
+
+`env` rules match variable names. On Windows, these names are case-insensitive.
+With a restricted policy, direct reads, assignments and deletions on `process.env`
+check the named variable. Enumeration and property descriptor lookups only expose
+currently granted variables and do not prompt.
+
+```sh
+tuki --allow-env=APP_MODE,API_TOKEN --deny-env=SECRET main.mjs
+tuki --allow-sys=hostname,memory main.mjs
+```
+
+The following `sys` resource names are used by guarded system APIs:
+
+| Resource            | Example API                                  |
+| ------------------- | -------------------------------------------- |
+| `hostname`          | `os.hostname()`                              |
+| `os-release`        | `os.release()` and kernel information        |
+| `cpus`              | `os.cpus()`                                  |
+| `memory`            | `os.totalmem()`, `os.freemem()`              |
+| `loadavg`, `uptime` | `os.loadavg()`, `os.uptime()`                |
+| `userInfo`          | `os.userInfo()`                              |
+| `networkInterfaces` | `os.networkInterfaces()`                     |
+| `priority`          | `os.getPriority()`, `os.setPriority()`       |
+| `uid`, `gid`        | Process credentials and supplementary groups |
+| `chdir`             | `process.chdir()` (also checks read access)  |
+| `umask`             | Changing `process.umask()`                   |
+| `kill`              | `process.kill()`                             |
+
+Changing the host process title requires category-wide `sys` permission. Not every
+piece of process metadata or system information is permission-gated.
+
+### Subprocesses, native code and storage
+
+For a scoped `run` grant, pass an absolute executable path to the child-process API.
+An unresolved command name (including a PATH lookup) or a relative executable
+requires category-wide `run` permission. The same distinction applies to opening
+a native library through `ffi`: an absolute library path can be checked against a
+scoped rule, while a loader-resolved name requires category-wide permission.
+Raw native pointer operations also require category-wide `ffi` permission.
+
+```sh
+tuki --allow-run=/absolute/path/to/tool main.mjs
+tuki --allow-addons=./node_modules/my-addon/binding.node main.mjs
+```
+
+These grants authorize launching or loading the resource. They do not constrain what
+the resulting subprocess, native addon or native library can do with the host's OS
+privileges. Do not grant them to untrusted code.
+
+[SQLite](/docs/storage) requires category-wide read and write permission, including
+for in-memory databases, and checks those grants during subsequent database
+operations. Enabling SQLite extension loading also requires category-wide FFI
+permission. [WASI](/docs/wasm) preopened directories require category-wide read
+and write permission.
+
+## Runtime prompts
+
+Tuki can ask for access when an operation requires a permission that has neither
+been granted nor explicitly denied. The CLI prompts only when both standard input
+and standard error are terminals, and prompting has not been disabled.
+
+A prompt includes the requested permission, the requesting API when available and
+the JavaScript stack with source-mapped locations where available. For example:
+
+```text
+Tuki requests "read access to /project/data/message.txt"
+  requested by "read_file_async"
+  at "<anonymous>" ("/project/main.mjs":3:19)
+[y] allow, [A] allow category, [n] deny, [N] deny category:
+```
+
+| Response | Effect                                                       |
+| -------- | ------------------------------------------------------------ |
+| `y`      | Remember a grant for the requested resource.                 |
+| `A`      | Grant the entire requested category, except explicit denies. |
+| `n`      | Remember a denial for the requested resource.                |
+| `N`      | Deny the entire requested category.                          |
+
+The decisions are kept in the live policy, not written back to `tuki.json`. A refusal,
+invalid response or end-of-input denies the request. A query does not prompt.
+Concurrent requests sharing a policy are serialized, and subsequent requests can
+reuse the prior decision.
+
+## Project configuration
+
+Use a top-level `permissions` object in [`tuki.json` or `tuki.jsonc`](/docs/configuration)
+to keep a project's policy alongside its runtime options.
+
+```jsonc
+{
+    "$schema": "https://tuki.js.org/schemas/tuki.json",
+    "permissions": {
+        "prompt": false,
+        "read": {
+            "allow": ["./data"],
+            "deny": ["./data/private"],
+        },
+        "write": ["./output"],
+        "net": ["api.example.com:443"],
+        "env": ["APP_MODE"],
+        "run": false,
+        "ffi": false,
+        "addons": false,
+        "worker": true,
+    },
+}
+```
+
+A category accepts the following forms:
+
+| Value                               | Meaning                                       |
+| ----------------------------------- | --------------------------------------------- |
+| `true`                              | Grant the entire category.                    |
+| `false`                             | Explicitly deny the entire category.          |
+| `["resource1", "resource2"]`        | Grant only those resources.                   |
+| `{ "allow": [...], "deny": [...] }` | Combine resource-specific grants and denials. |
+| `{ "allow": true, "deny": [...] }`  | Grant the category with specific exceptions.  |
+| `{ "deny": true }`                  | Explicitly deny the entire category.          |
+
+Inside a combined rule, `allow` and `deny` each accept a boolean or a resource list.
+A false value inside a combined rule adds no rules. An empty array also adds no rules.
+Omitted categories are not implicitly granted. When prompting is available, operations
+without a matching grant or explicit denial can request permission.
+
+The additional keys `allowAll: true` and `denyAll: true` apply to all categories.
+`prompt: false` disables prompts. `prompt: true` does not force an interactive prompt
+when the terminal is unavailable or `--no-prompt` is passed.
+
+CLI grants and denials are combined with the configuration rather than replacing it.
+An explicit denial from either source takes precedence. Use `--no-config` to ignore a
+project's policy when you want to supply your own, or `--config` to select a particular
+configuration file. Do not trust a policy file supplied by untrusted code.
+
+## JavaScript API
+
+Import the default `Tuki` object from `tuki:runtime`, or import its named
+`permissions` export. Both refer to the same permissions object.
+
+```js
+import Tuki, { permissions } from 'tuki:runtime';
+
+const descriptor = { name: 'net', host: 'api.example.com:443' };
+const status = await Tuki.permissions.query(descriptor);
+
+if (status.state === 'prompt') {
+    await permissions.request(descriptor);
+}
+
+if (status.state === 'granted' && !status.partial) {
+    const response = await fetch('https://api.example.com/');
+    console.log(response.status);
+}
+```
+
+Every method takes a permission descriptor. Omitting the resource queries or requests
+the entire category, not just one of its resources.
+
+| Descriptor name                            | Resource property | Example                                              |
+| ------------------------------------------ | ----------------- | ---------------------------------------------------- |
+| `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                   |
+| `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`            |
+| `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`              |
+| `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }` |
+| `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                  |
+| `worker`, `inspector`                      | None              | `{ name: 'worker' }`                                 |
+
+Resource values are strings. Relative paths are resolved against the process working
+directory when the descriptor is used. The runtime module is available in the standard
+runtime even when the permission model is not enabled.
+
+### Query, request and revoke
+
+| Asynchronous method   | Synchronous method | Behavior                                                     |
+| --------------------- | ------------------ | ------------------------------------------------------------ |
+| `query(descriptor)`   | `querySync()`      | Read the current policy without prompting or changing it.    |
+| `request(descriptor)` | `requestSync()`    | Ask the host for a decision if the state is `prompt`.        |
+| `revoke(descriptor)`  | `revokeSync()`     | Remove overlapping grants without removing explicit denials. |
+
+The asynchronous methods return a promise for a `PermissionStatus`. Their synchronous
+counterparts return it directly. Prefer `request()` when explicitly prompting so the
+host prompt runs off the JavaScript thread. Synchronous requests and native operations
+that require permission may block while waiting for the host.
+
+The returned status has two read-only getters:
+
+- `state` is `'granted'`, `'denied'` or `'prompt'`.
+- `partial` indicates that the requested descriptor overlaps an explicitly denied resource.
+
+A category or directory may be granted only partially, for example when read access is
+granted to a directory except its private child directory. Only a granted status with
+`partial: false` authorizes the whole descriptor. A scoped grant does not itself grant
+the category-wide descriptor.
+
+Status objects are live. Reading either getter after a policy change returns the
+current value without another call to `query()`. There are no change events yet.
+Revocation removes overlapping grants, including a broader grant that covers the
+revoked resource. It does not create a permanent deny rule: a subsequent request can
+prompt again if the host allows prompting. An explicit denial cannot be revoked.
+
+When permissions are disabled, queries report granted and revocation does not enable
+the model or restrict the runtime.
+
+### Handling denied operations
+
+A guarded operation rejects or throws when permission is unavailable. Node filesystem
+callbacks receive the error through their error argument. Promise-based filesystem
+APIs reject with an error, just as other I/O failures do.
+
+```js
+import { readFile } from 'node:fs/promises';
+
+try {
+    console.log(await readFile('./data/message.txt', 'utf8'));
+} catch (error) {
+    if (error.code === 'ERR_ACCESS_DENIED') {
+        console.error('File permission denied:', error.resource);
+    } else {
+        throw error;
+    }
+}
+```
+
+Native permission errors use `ERR_ACCESS_DENIED` and can include `permission` and
+`resource` properties. Different Web APIs may expose failures through their own
+error or rejection conventions. A permission request that is refused returns a denied
+status rather than throwing solely because the host refused it.
+
+## Node.js compatibility
+
+When the permission model is enabled and the Node extension is installed,
+`process.permission` exposes the Node-style `has(scope, resource?)` and
+`drop(scope, resource?)` methods.
+
+```js
+import process from 'node:process';
+
+if (process.permission?.has('fs.read', './data')) {
+    process.permission.drop('fs.read', './data');
+}
+```
+
+`has()` never prompts. It returns true only for a fully granted descriptor. Unlike
+`Tuki.permissions.revoke()`, `drop()` adds an explicit denial to the current policy
+that subsequent requests cannot restore. Neither method closes previously acquired
+handles. The object is absent when permissions are disabled.
+
+| Node scope  | Tuki category |
+| ----------- | ------------- |
+| `fs.read`   | `read`        |
+| `fs.write`  | `write`       |
+| `child`     | `run`         |
+| `worker`    | `worker`      |
+| `addons`    | `addons`      |
+| `ffi`       | `ffi`         |
+| `net`       | `net`         |
+| `inspector` | `inspector`   |
+
+Use `tuki:runtime` for environment and system permissions, status inspection and
+interactive requests. Tuki's opt-in policy and prompt semantics differ from Node's
+permission model.
+
+## Worker permissions
+
+Both [Web Workers and Node worker threads](/docs/workers) require `worker` permission
+to start. By default a worker inherits the parent's live policy. You can narrow its
+access with the experimental `unstable_permissions` option.
+
+```js
+const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
+    type: 'module',
+    unstable_permissions: {
+        read: ['./data'],
+        write: false,
+        net: false,
+    },
+});
+```
+
+```js
+import { Worker } from 'node:worker_threads';
+
+const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
+    unstable_permissions: 'none',
+});
+```
+
+For either constructor, `unstable_permissions` can be:
+
+- `'inherit'` (the default): inherit the parent's live policy with independent local revocation.
+- `'none'`: start without any permission grants.
+- An object mapping categories to booleans, resource arrays or combined allow/deny rules,
+  as in project configuration. Global keys such as `prompt` and `allowAll` are not accepted.
+
+Relative paths in the options use the process working directory, not the worker's file
+location. A configured worker cannot obtain permissions its parent has not already
+granted in full. Construction rejects an attempt to grant more than the parent allows,
+rather than prompting to expand the parent policy. Omitted grants in a restricted worker
+cannot be requested to expand its policy.
+
+For inherited workers, prompts belong to the parent's host policy. A parent's subsequent
+denials or revocations constrain child workers as well. A worker's local revocation does
+not revoke a grant in the parent. If the parent is unrestricted and no worker policy is
+specified, the worker is also unrestricted.
+
+## Embedding in Rust
+
+The Rust host owns the permission container and installs it through the runtime builder.
+The container and its rules are available through `tuki_runtime::permissions` and
+`tuki_core::permissions`. No policy is enabled unless the host supplies one.
+
+```rust
+use tuki_runtime::permissions::{
+    PermissionDescriptor, PermissionKind, PermissionsContainer,
+};
+
+let policy = PermissionsContainer::builder()
+    .allow(PermissionDescriptor::new(PermissionKind::Read, "./data")?)
+    .deny(PermissionDescriptor::category(PermissionKind::Ffi))
+    .build();
+
+let mut runtime = tuki_runtime::builder()
+    .permissions(policy.clone())
+    .build()?;
+
+runtime.execute_main_module("main.mjs").await?;
+```
+
+A builder-created container enables the model. It starts without grants and has no
+prompter by default. Use `allow_all()` or `deny_all()` on the builder for category-wide
+rules. Cloning a container shares the same live decisions, so a host can retain one to
+query, revoke or drop permissions while a runtime is active. Construct a separate
+container for each independent policy.
+
+The minimal `tuki_core::Tuki::builder()` also accepts `permissions(policy)`. The standard
+builder installs the `tuki:runtime` module. A custom core builder can install the
+`tuki_runtime_api::init()` extension if JavaScript needs that module.
+
+### Host-defined prompters
+
+Implement `PermissionPrompter` to decide requests in the host application. For example,
+a desktop application can display a dialog instead of reading from a terminal.
+
+```rust
+use tuki_runtime::permissions::{
+    PermissionDecision, PermissionKind, PermissionPrompter, PermissionRequest,
+    PermissionsContainer,
+};
+
+struct HostPrompter;
+
+impl PermissionPrompter for HostPrompter {
+    fn prompt(&self, request: &PermissionRequest) -> PermissionDecision {
+        if request.descriptor.kind() == PermissionKind::Env
+            && request.descriptor.resource().as_deref() == Some("APP_MODE")
+        {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Deny
+        }
+    }
+}
+
+let policy = PermissionsContainer::builder()
+    .prompter(HostPrompter)
+    .build();
+```
+
+A request contains the permission descriptor, optional API name and owned stack frames.
+Each frame has optional function, file, line and column fields. The host can inspect
+these to explain why access was requested.
+
+The prompter must implement `Send + Sync`. It is called without the policy lock held
+and may run on a blocking worker thread. A prompt must not recursively request a new
+permission on the same policy. Queries are safe. Serialize UI access if your prompter
+is shared by independent policies.
+
+For custom worker factories, pass the policy from `WorkerContext::permissions()` to
+the child runtime builder so its parent authorization ceiling is preserved.
+
+### Native operations
+
+Custom [extensions](/docs/extensions) can opt in to checks on a native operation using
+`#[op(permissions(...))]`. Checks run after argument conversion and before entering
+the operation body or spawning the asynchronous work.
+
+```rust
+use tuki_core::{op, values::Result};
+
+#[op(permissions(read(path)))]
+fn read_text(path: String) -> Result<String> {
+    Ok(std::fs::read_to_string(path)?)
+}
+
+#[op(permissions(read, write))]
+fn read_and_write_allowed() -> bool {
+    true
+}
+```
+
+Use a bare category for category-wide checks, a named string argument for a scoped
+check, or `net(host, port)` for a hostname and port check. Multiple checks are required
+together.
+
+For operations whose permissions depend on their arguments or state, inject the host's
+`PermissionsContainer` as a Rust argument. It is not supplied by JavaScript.
+
+```rust
+use tuki_core::{
+    op,
+    permissions::{PermissionKind, PermissionsContainer},
+};
+
+#[op]
+fn can_start_worker(permissions: PermissionsContainer) -> bool {
+    permissions.allows_all(PermissionKind::Worker)
+}
+```
+
+A bare `#[op]` does not perform any automatic permission checks. The host can use
+`permissions::check_category(ctx, kind, api)`, `check_resource(ctx, kind, resource, api)`
+or `check_net(ctx, host, port, api)` for dynamic checks that prompt and return a
+JavaScript permission error when denied. For an operation that queues work or acquires
+resources later, authorization at the call boundary may not be sufficient. Validate
+the actual resource being used at the relevant point.
+
+## Security limitations
+
+Permissions control the native operations that consult the policy. They are not a
+hardened isolation boundary for hostile scripts or dependencies.
+
+- Local ESM and CommonJS module loading does not check read permission. This includes
+  supported data module imports.
+- Resources that have already been acquired, such as file descriptors, directory
+  streams, watches, socket connections and native handles, are not automatically closed
+  by revocation or permanent denial. Filesystem descriptor metadata operations use
+  the rights granted when opening the descriptor or a current category-wide grant.
+- Filesystem checks coordinate permission-aware Tuki operations. External filesystem
+  mutations and symlink races are outside that protection. Network rules are not an
+  IP firewall and do not guard against DNS rebinding.
+- Subprocesses, native addons, FFI and unchecked custom native operations can operate
+  with the host's full privileges.
+- CLI startup and host-controlled configuration happen outside the JavaScript policy.
+  For example, `tuki run` executes package scripts through a shell, and `--env-file`
+  is a host option that loads environment values. Do not treat these as restricted
+  JavaScript file or process operations.
+- `--watch` and `tuki compile` do not support permission policies yet. They reject
+  configured policies instead of silently running without them.
+
+Use operating-system isolation with appropriate filesystem, network and process
+restrictions when running untrusted code. Workers and permission policies alone are
+not a substitute.
