@@ -36,6 +36,7 @@ const {
     NumberIsNaN,
     ObjectCreate,
     ObjectFreeze,
+    ObjectHasOwn,
     ObjectPrototypePropertyIsEnumerable,
     ReflectApply,
     ReflectOwnKeys,
@@ -452,7 +453,16 @@ export function createDictionaryConverter<T>(
     const own = sortMembers(members);
 
     for (let index = 0; index < own.length; index++) {
-        flattened[flattened.length] = own[index];
+        const member = own[index];
+        // Metadata is runtime-owned, unlike the dictionary argument. A lazily loaded
+        // module may create member descriptors after user code polluted Object.prototype.
+        flattened[flattened.length] = {
+            __proto__: null,
+            key: member.key,
+            converter: member.converter,
+            required: ObjectHasOwn(member, 'required') ? member.required : false,
+            defaultValue: ObjectHasOwn(member, 'defaultValue') ? member.defaultValue : undefined,
+        } as DictionaryMember;
     }
 
     for (let index = 0; index < flattened.length; index++) {
