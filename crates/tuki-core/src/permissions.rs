@@ -45,7 +45,7 @@ fn denied(ctx: Ctx<'_>, error: PermissionDenied) -> Error {
         PermissionKind::Worker => "WorkerThreads",
         PermissionKind::Addons => "Addons",
         PermissionKind::Ffi => "FFI",
-        PermissionKind::Net => "Network",
+        PermissionKind::Net | PermissionKind::NetConnect | PermissionKind::NetListen => "Network",
         PermissionKind::Inspector => "Inspector",
         PermissionKind::Env => "Environment",
         PermissionKind::Sys => "System",
@@ -84,7 +84,25 @@ pub fn check_resource(ctx: Ctx<'_>, kind: PermissionKind, resource: &str, api: &
 }
 
 pub fn check_net(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
-    if current(ctx)?.allows_all(PermissionKind::Net) {
+    check_net_kind(ctx, PermissionKind::Net, host, port, api)
+}
+
+pub fn check_net_connect(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
+    check_net_kind(ctx, PermissionKind::NetConnect, host, port, api)
+}
+
+pub fn check_net_listen(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
+    check_net_kind(ctx, PermissionKind::NetListen, host, port, api)
+}
+
+pub fn check_net_kind(
+    ctx: Ctx<'_>,
+    kind: PermissionKind,
+    host: &str,
+    port: u16,
+    api: &str,
+) -> Result<()> {
+    if current(ctx)?.allows_all(kind) {
         return Ok(());
     }
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -93,5 +111,30 @@ pub fn check_net(ctx: Ctx<'_>, host: &str, port: u16, api: &str) -> Result<()> {
     } else {
         format!("{host}:{port}")
     };
-    check_resource(ctx, PermissionKind::Net, &resource, api)
+    check_resource(ctx, kind, &resource, api)
+}
+
+/// Check the actual address selected by native DNS resolution. The original
+/// hostname grant authorizes the lookup, but must not override an IP denial.
+pub fn check_resolved_net(
+    policy: &PermissionsContainer,
+    kind: PermissionKind,
+    host: &str,
+    address: std::net::SocketAddr,
+) -> std::io::Result<()> {
+    if policy.allows_all(kind) {
+        return Ok(());
+    }
+    let descriptor = PermissionDescriptor::new(kind, &address.to_string())?;
+    if policy.explicitly_denies(&descriptor)
+        || (kind == PermissionKind::NetListen
+            && address.ip().is_unspecified()
+            && !matches!(host, "0.0.0.0" | "::" | "[::]"))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            PermissionDenied(descriptor),
+        ));
+    }
+    Ok(())
 }

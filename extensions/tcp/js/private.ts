@@ -10,6 +10,7 @@ import {
     tcpBindOptions,
     tcpConnect,
     tcpConnectStart,
+    tcpResolveConnect,
     tcpBindPath,
     tcpConnectPathStart,
     tcpConnectCancel,
@@ -130,6 +131,10 @@ export async function bindOptions(
     endpoint(hostname, port);
     return unwrap(await tcpBindOptions(hostname, port, backlog, ipv6Only, reusePort), 'listen');
 }
+export async function resolveConnect(hostname: string, port: number, family: number) {
+    endpoint(hostname, port);
+    return unwrap(await tcpResolveConnect(hostname, port, family), 'getaddrinfo');
+}
 export function startConnect(
     hostname: string,
     port: number,
@@ -138,6 +143,7 @@ export function startConnect(
     family: number,
     referenced: boolean,
     attemptTimeout = 0,
+    resolved?: unknown,
 ) {
     endpoint(hostname, port);
     const connection = tcpConnectStart(
@@ -148,6 +154,7 @@ export function startConnect(
         family,
         referenced,
         attemptTimeout,
+        resolved,
     );
     const handle = connection[0];
     const result = connection[1];

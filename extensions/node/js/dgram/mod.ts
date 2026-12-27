@@ -156,28 +156,32 @@ export class Socket extends Emitter {
         }
         return result.promise;
     }
-    #ensureBound(p = 0, host = this.#defaultHost()): Promise<void> {
+    #ensureBound(p = 0, host = this.#defaultHost(), target = '', targetPort = 0): Promise<void> {
         if (this.#bound !== undefined) return this.#bound;
-        const promise = this.#bind(p, host);
+        const promise = this.#bind(p, host, target, targetPort);
         this.#bound = promise;
         PromisePrototypeThen(promise, noop, () => {
             if (this.#bound === promise && !this.#closed) this.#bound = undefined;
         });
         return promise;
     }
-    async #bind(p: number, host: string): Promise<void> {
+    async #bind(p: number, host: string, target: string, targetPort: number): Promise<void> {
         const ip = await this.#resolve(host);
         if (this.#closed || this.#closing) throw badSocket();
-        const binding = await udp.bind({
-            hostname: ip,
-            port: p,
-            family: this.#family,
-            reuseAddr: this.#opts.reuseAddr,
-            reusePort: this.#opts.reusePort,
-            ipv6Only: this.#opts.ipv6Only,
-            recvBufferSize: this.#opts.recvBufferSize,
-            sendBufferSize: this.#opts.sendBufferSize,
-        });
+        const binding = await udp.bind(
+            {
+                hostname: ip,
+                port: p,
+                family: this.#family,
+                reuseAddr: this.#opts.reuseAddr,
+                reusePort: this.#opts.reusePort,
+                ipv6Only: this.#opts.ipv6Only,
+                recvBufferSize: this.#opts.recvBufferSize,
+                sendBufferSize: this.#opts.sendBufferSize,
+            },
+            target,
+            targetPort,
+        );
         const handle = binding[0];
         if (this.#closing || this.#closed) {
             udp.close(handle);
@@ -269,7 +273,7 @@ export class Socket extends Emitter {
         );
     }
     async #connect(p: number, host: string) {
-        await this.#ensureBound();
+        await this.#ensureBound(0, this.#defaultHost(), host, p);
         const ip = await this.#resolve(host);
         const handle = this.#running();
         const peer = await udp.connect(handle, ip, p, this.#family);
@@ -328,7 +332,7 @@ export class Socket extends Emitter {
         }
         const count = udp.length(bytes);
         // Start implicit binding synchronously before queuing the first send.
-        const bound = this.#ensureBound();
+        const bound = this.#ensureBound(0, this.#defaultHost(), host, destination);
         // Keep the data rooted and stable until the queued send completes.
         const payload = new Uint8Array(bytes);
         const context = capture();

@@ -213,9 +213,9 @@ async fn udp_send_accepts_scoped_hostname_and_port() {
         .unwrap();
     let port = receiver.local_addr().unwrap().port();
     let policy = PermissionsContainer::builder()
-        .allow(PermissionDescriptor::new(PermissionKind::Net, "0.0.0.0:0").unwrap())
         .allow(
-            PermissionDescriptor::new(PermissionKind::Net, &format!("localhost:{port}")).unwrap(),
+            PermissionDescriptor::new(PermissionKind::NetConnect, &format!("localhost:{port}"))
+                .unwrap(),
         )
         .build();
     let fixture = support::Fixture::new();
@@ -240,4 +240,159 @@ async fn udp_send_accepts_scoped_hostname_and_port() {
     let mut data = [0; 8];
     assert_eq!(receiver.recv_from(&mut data).unwrap().0, 2);
     assert_eq!(&data[..2], b"ok");
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn connect_only_runtime_can_fetch_but_cannot_listen() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let host = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 2048];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::new(PermissionKind::NetConnect, &format!(":{port}")).unwrap())
+        .deny(PermissionDescriptor::category(PermissionKind::NetListen))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new().run_entry(&mut runtime, "entry.mjs", &format!(r#"
+        import {{ serve }} from 'tuki:http';
+        import {{ createServer }} from 'node:net';
+        import {{ createSocket }} from 'node:dgram';
+        import Tuki from 'tuki:runtime';
+        equal(Tuki.permissions.querySync({{ name: 'net-connect', host: '127.0.0.1:{port}' }}).state, 'granted');
+        equal(Tuki.permissions.querySync({{ name: 'net-listen' }}).state, 'denied');
+        equal(await (await fetch('http://127.0.0.1:{port}')).text(), 'ok');
+        let denied = false;
+        try {{ serve({{ hostname: '127.0.0.1', port: 0, fetch: () => new Response('bad') }}); }}
+        catch (error) {{ denied = error.code === 'ERR_ACCESS_DENIED'; }}
+        assert(denied, 'connect-only runtime started a server');
+        await new Promise((resolve, reject) => {{
+            const server = createServer();
+            server.once('error', error => error.code === 'ERR_ACCESS_DENIED' ? resolve() : reject(error));
+            server.listen(0, '127.0.0.1', () => {{ server.close(); reject(Error('TCP listen was allowed')); }});
+        }});
+        await new Promise((resolve, reject) => {{
+            const socket = createSocket('udp4');
+            socket.once('error', error => {{
+                socket.close();
+                if (error.code === 'ERR_ACCESS_DENIED') resolve();
+                else reject(error);
+            }});
+            socket.bind(0, '127.0.0.1', () => {{ socket.close(); reject(Error('UDP bind was allowed')); }});
+        }});
+    "#)).await.unwrap();
+    host.await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn listen_only_runtime_can_respond_but_cannot_fetch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let host = tokio::spawn(async move {
+        let mut socket = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(socket) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    break socket;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        assert!(String::from_utf8_lossy(&response).contains("listen only"));
+    });
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::new(PermissionKind::NetListen, &format!(":{port}")).unwrap())
+        .deny(PermissionDescriptor::category(PermissionKind::NetConnect))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new()
+        .run_entry(
+            &mut runtime,
+            "entry.mjs",
+            &format!(
+                r#"
+        import {{ serve }} from 'tuki:http';
+        import {{ lookup }} from 'node:dns/promises';
+        import Tuki from 'tuki:runtime';
+        const status = Tuki.permissions.querySync({{ name: 'net', host: '127.0.0.1:{port}' }});
+        assert(status.state !== 'granted' || status.partial);
+        let denied = false;
+        try {{ await fetch('http://127.0.0.1:1'); }} catch {{ denied = true; }}
+        assert(denied, 'listen-only fetch succeeded');
+        denied = false;
+        try {{ await lookup('localhost'); }} catch {{ denied = true; }}
+        assert(denied, 'listen-only DNS lookup succeeded');
+        denied = false;
+        try {{ new WebSocket('ws://127.0.0.1:1'); }}
+        catch (error) {{ denied = error.code === 'ERR_ACCESS_DENIED'; }}
+        assert(denied, 'listen-only WebSocket succeeded');
+        const server = serve({{ hostname: '127.0.0.1', port: {port}, fetch() {{
+            setTimeout(() => server.stop(), 25);
+            return new Response('listen only');
+        }} }});
+    "#
+            ),
+        )
+        .await
+        .unwrap();
+    host.await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn implicit_udp_client_receives_only_contacted_peers() {
+    let receiver = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let rogue = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = receiver.local_addr().unwrap().port();
+    let host = tokio::spawn(async move {
+        let mut bytes = [0; 16];
+        let (_, peer) = receiver.recv_from(&mut bytes).await.unwrap();
+        rogue.send_to(b"unsolicited", peer).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        receiver.send_to(b"reply", peer).await.unwrap();
+    });
+    let policy = PermissionsContainer::builder()
+        .allow(
+            PermissionDescriptor::new(PermissionKind::NetConnect, &format!("127.0.0.1:{port}"))
+                .unwrap(),
+        )
+        .deny(PermissionDescriptor::category(PermissionKind::NetListen))
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+    support::Fixture::new().run_entry(&mut runtime, "entry.mjs", &format!(r#"
+        import {{ createSocket }} from 'node:dgram';
+        const socket = createSocket('udp4');
+        try {{
+            const reply = new Promise((resolve, reject) => {{
+                const timer = setTimeout(() => reject(Error('No reply')), 3000);
+                socket.once('error', error => {{ clearTimeout(timer); reject(error); }});
+                socket.once('message', data => {{ clearTimeout(timer); resolve(data.toString()); }});
+                socket.send('request', {port}, '127.0.0.1', error => {{
+                    if (error) {{ clearTimeout(timer); reject(error); }}
+                }});
+            }});
+            equal(await reply, 'reply');
+        }} finally {{ socket.close(); }}
+    "#)).await.unwrap();
+    host.await.unwrap();
 }

@@ -13,7 +13,7 @@ export type PermissionDescriptor =
     | { name: 'read' | 'write' | 'ffi' | 'addons' | 'import'; path?: string }
     | { name: 'run'; command?: string }
     | { name: 'env'; variable?: string }
-    | { name: 'net'; host?: string }
+    | { name: 'net' | 'net-connect' | 'net-listen'; host?: string }
     | { name: 'sys'; kind?: string }
     | { name: 'worker' | 'inspector' };
 
@@ -43,6 +43,8 @@ function argumentsFor(
             resource = descriptor.command;
             break;
         case 'net':
+        case 'net-connect':
+        case 'net-listen':
             resource = descriptor.host;
             break;
         case 'env':

@@ -72,13 +72,16 @@ needs. `--no-prompt` by itself enables the policy without granting any category.
 ## Permission categories
 
 Each category has an allow flag and a deny flag. The names in the first column are
-also used in configuration and permission descriptors.
+also used in permission descriptors. Configuration uses `netConnect` and
+`netListen` for the directional network categories.
 
 | Name        | Controls                                                  | Optional resource                 |
 | ----------- | --------------------------------------------------------- | --------------------------------- |
 | `read`      | Filesystem reads, metadata, directory listing and watches | File or directory path            |
 | `write`     | Filesystem writes and mutations                           | File or directory path            |
-| `net`       | Network connections, listening sockets and DNS            | Hostname or IP, optionally a port |
+| `net`       | Both network directions                                  | Hostname or IP, optionally a port |
+| `net-connect` | Outbound network connections and explicit DNS queries | Hostname, IP or port |
+| `net-listen` | Network listeners and explicit UDP binds | Hostname, IP or port |
 | `env`       | Reading and modifying `process.env`                       | Environment variable name         |
 | `run`       | Launching child processes                                 | Executable path                   |
 | `sys`       | Selected host information and process operations          | Operation name                    |
@@ -121,29 +124,57 @@ importable files. Native addons still require the separate `addons` permission.
 
 ### Network
 
-Use hostnames, IP addresses and optional port numbers, without a URL scheme or path.
-A hostname without a port matches that host on any port. Host names are matched
-case-insensitively. IPv6 addresses with a port must use brackets.
+Grant `net-connect` to initiate outbound connections and `net-listen` to bind
+listening sockets. The existing `net` permission grants or denies both directions.
+A denial in either direction still applies when using `--allow-net` or `-A`.
 
 ```sh
-tuki --allow-net=api.example.com:443,127.0.0.1:3000 main.mjs
-tuki --allow-net='[::1]:8080' main.mjs
-tuki --allow-net=localhost main.mjs
+tuki --allow-net-listen=:3000 --no-prompt server.mjs
+tuki --allow-net-connect=api.example.com:443 --no-prompt client.mjs
+tuki --allow-net-listen=localhost:3000,:8080 --allow-net-connect=api.example.com:443 main.mjs
+tuki --allow-net --deny-net-listen main.mjs
 ```
 
-Rules are specific to the named host. Wildcards and URL-based rules are not supported.
-Allowing `example.com` does not automatically allow `api.example.com` or an unrelated
-IP address.
+Use hostnames, IP addresses and optional port numbers without a URL scheme or path.
+Hostnames are case-insensitive. IPv6 addresses with ports must use brackets.
 
-Network checks apply to HTTP requests, redirects, WebSocket connections, TCP and UDP
-operations, HTTP server binds and DNS operations. A standalone DNS lookup checks the
-hostname without a port, so a port-specific grant alone does not authorize it. UDP multicast
-membership requires category-wide network permission.
-Unix domain sockets require category-wide network permission and filesystem access
-to the socket path (read for connecting, write for binding).
+| Resource | Meaning |
+| --- | --- |
+| `localhost:3000` | Specific hostname and port |
+| `127.0.0.1:3000` | Specific IPv4 address and port |
+| `[::1]:3000` | Specific IPv6 address and port |
+| `:3000` | Any host or interface on port 3000 |
+| `localhost` | Specific hostname on any port |
+| `0.0.0.0:3000` | IPv4 wildcard bind |
+| `[::]:3000` | IPv6 wildcard bind (may also expose IPv4) |
+| `127.0.0.1:0` | An OS-assigned ephemeral listen port |
 
-Network rules authorize the host and port supplied to the checked operation. They do
-not implement a packet firewall or defend against DNS rebinding.
+A grant for localhost does not permit an all-interface bind. A wildcard listen
+request is rejected if it overlaps a narrower explicit denial. Port zero is
+conservatively rejected when a denial overlaps a possible assigned port.
+Subdomain wildcards and URL-based rules are not supported.
+
+Outbound checks apply to HTTP requests and redirects, WebSocket clients, TCP/TLS
+connections, UDP destinations and DNS queries. Listening checks apply to HTTP,
+TCP/TLS listeners and explicit UDP binds. An accepted TCP connection can respond
+without outbound permission. Outbound connections do not need listen permission
+to receive responses or use an ephemeral local source port.
+
+A standalone DNS lookup checks the hostname without a port. DNS resolution inside
+an authorized transport operation does not require a separate grant. Resolved
+IP addresses are checked against explicit IP denials. Restricted Fetch requests
+pin the checked addresses for that request rather than reusing an unchecked
+connection pool. These rules are not a packet firewall or a general DNS security
+mechanism. Hostname grants do not authorize an unrelated IP address supplied by
+the application.
+
+An implicitly bound UDP client can receive replies from its connected peer or
+the most recent 1024 outbound destinations. An explicit UDP binding requires
+listen permission, and sending to a new remote endpoint requires connect
+permission. UDP multicast membership requires a category-wide listen grant and
+a listener-capable binding. Unix domain sockets still require the entire
+`net` permission and filesystem access to the socket path (read for connecting,
+write for binding).
 
 ### Environment and system
 
@@ -244,7 +275,8 @@ to keep a project's policy alongside its runtime options.
             "deny": ["./data/private"],
         },
         "write": ["./output"],
-        "net": ["api.example.com:443"],
+        "netConnect": ["api.example.com:443"],
+        "netListen": ["localhost:3000"],
         "env": ["APP_MODE"],
         "run": false,
         "ffi": false,
@@ -307,6 +339,8 @@ the entire category, not just one of its resources.
 | ------------------------------------------ | ----------------- | ---------------------------------------------------- |
 | `read`, `write`, `ffi`, `addons`, `import` | `path`            | `{ name: 'read', path: './data' }`                   |
 | `net`                                      | `host`            | `{ name: 'net', host: 'localhost:3000' }`            |
+| `net-connect` | `host` | `{ name: 'net-connect', host: 'api.example.com:443' }` |
+| `net-listen` | `host` | `{ name: 'net-listen', host: ':3000' }` |
 | `env`                                      | `variable`        | `{ name: 'env', variable: 'APP_MODE' }`              |
 | `run`                                      | `command`         | `{ name: 'run', command: '/absolute/path/to/tool' }` |
 | `sys`                                      | `kind`            | `{ name: 'sys', kind: 'hostname' }`                  |
@@ -401,6 +435,8 @@ handles. The object is absent when permissions are disabled.
 | `addons`    | `addons`      |
 | `ffi`       | `ffi`         |
 | `net`       | `net`         |
+| `net-connect` | `net-connect` |
+| `net-listen` | `net-listen` |
 | `inspector` | `inspector`   |
 
 Use `tuki:runtime` for environment and system permissions, status inspection and
@@ -419,7 +455,8 @@ const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
     unstable_permissions: {
         read: ['./data'],
         write: false,
-        net: false,
+        'net-connect': false,
+        'net-listen': ['localhost:3000'],
     },
 });
 ```
@@ -546,7 +583,8 @@ fn read_and_write_allowed() -> bool {
 ```
 
 Use a bare category for category-wide checks, a named string argument for a scoped
-check, or `net(host, port)` for a hostname and port check. Multiple checks are required
+check, or `net_connect(host, port)` and `net_listen(host, port)` for directional
+checks. `net(host, port)` checks both directions. Multiple checks are required
 together.
 
 For operations whose permissions depend on their arguments or state, inject the host's

@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    Connector, WebSocketStream, connect_async_tls_with_config,
+    Connector, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
         self, Message,
         client::IntoClientRequest,
@@ -426,7 +426,13 @@ pub fn websocket_connect<'js>(
         } else {
             80
         });
-    tuki_core::permissions::check_net(ctx, host, port, "WebSocket")?;
+    tuki_core::permissions::check_net_connect(ctx, host, port, "WebSocket")?;
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let policy = tuki_core::permissions::current(ctx)?;
+    let cache = tuki_core::dns_cache::cache(ctx)?;
     request.headers_mut().insert(
         "origin",
         "null"
@@ -453,10 +459,30 @@ pub fn websocket_connect<'js>(
         true,
         SocketOptions::default(),
         async move {
-            let (stream, response) = connect_async_tls_with_config(
+            let mut addresses = cache
+                .resolve(&host, port)
+                .await
+                .map_err(|e| e.to_string())?;
+            addresses.retain(|addr| {
+                tuki_core::permissions::check_resolved_net(
+                    &policy,
+                    tuki_core::permissions::PermissionKind::NetConnect,
+                    &host,
+                    *addr,
+                )
+                .is_ok()
+            });
+            if addresses.is_empty() {
+                return Err("No permitted WebSocket address".to_owned());
+            }
+            let tcp = tokio::net::TcpStream::connect(addresses.as_slice())
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            let (stream, response) = client_async_tls_with_config(
                 request,
+                tcp,
                 Some(SocketOptions::default().config()),
-                true,
                 Some(connector),
             )
             .await

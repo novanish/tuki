@@ -3,7 +3,6 @@ import { capture, inContext } from 'tuki:core/async_context';
 import type { Context } from 'tuki:core/async_context';
 import { Duplex } from 'node:stream';
 import { enumerableMethods } from 'tuki:node-stream/core';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { codedError, invalidArgType } from 'tuki:node/errors';
 import {
@@ -17,6 +16,7 @@ import {
     openReader as tcpOpenReader,
     readError as tcpReadError,
     refConnect as tcpRefConnect,
+    resolveConnect as tcpResolveConnect,
     refSocket as tcpRefSocket,
     shutdown as tcpShutdown,
     slice as tcpSlice,
@@ -322,6 +322,7 @@ export class Socket extends Duplex {
     ) {
         let address = host;
         let selectedFamily = family;
+        let resolvedDestination: unknown;
         if (lookup !== undefined && !isIP(host)) {
             const result = PromiseWithResolvers<[string, number]>();
             try {
@@ -354,9 +355,10 @@ export class Socket extends Duplex {
         }
         if (this.#blockList !== undefined) {
             if (!isIP(address)) {
-                const resolved = await dnsLookup(address, { family: selectedFamily, all: false });
-                address = resolved.address;
-                selectedFamily = resolved.family;
+                const resolved = await tcpResolveConnect(address, targetPort, selectedFamily);
+                address = resolved[0];
+                selectedFamily = resolved[1];
+                resolvedDestination = resolved[2];
             }
             const ipFamily = isIP(address);
             if (!ipFamily)
@@ -373,6 +375,7 @@ export class Socket extends Duplex {
             selectedFamily,
             this.#referenced,
             attemptTimeout,
+            resolvedDestination,
         );
         this.#pendingConnect = pending.handle;
         let connection = await pending.result;

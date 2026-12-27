@@ -203,6 +203,8 @@ fn bind_address(
 }
 
 fn bind_addresses(
+    policy: &tuki_core::permissions::PermissionsContainer,
+    host: &str,
     addresses: impl Iterator<Item = SocketAddr>,
     backlog: u32,
     ipv6_only: bool,
@@ -210,6 +212,15 @@ fn bind_addresses(
 ) -> io::Result<Bound> {
     let mut last = None;
     for address in addresses {
+        if let Err(error) = tuki_core::permissions::check_resolved_net(
+            policy,
+            tuki_core::permissions::PermissionKind::NetListen,
+            host,
+            address,
+        ) {
+            last = Some(error);
+            continue;
+        }
         match bind_address(address, backlog, ipv6_only, reuse_port) {
             Ok(listener) => return Ok(listener),
             Err(error) => last = Some(error),
@@ -221,23 +232,37 @@ fn bind_addresses(
 #[op]
 fn tcp_bind<'js>(ctx: Ctx<'js>, hostname: String, port: u32) -> Result<Value<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &hostname, port, "tcp_bind")?;
+    tuki_core::permissions::check_net_listen(ctx, &hostname, port, "tcp_bind")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     // DNS for a bind hostname may block, just as in tuki:http. Node's
     // asynchronous listener API uses tcp_bind_options instead.
     let result = (hostname.as_str(), port)
         .to_socket_addrs()
-        .and_then(|addresses| bind_addresses(addresses, 511, false, false));
+        .and_then(|addresses| bind_addresses(&policy, &hostname, addresses, 511, false, false));
     Io(result).into_js(ctx)
 }
 
 #[op]
 fn tcp_connect<'js>(ctx: Ctx<'js>, hostname: String, port: u32) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &hostname, port, "tcp_connect")?;
+    tuki_core::permissions::check_net_connect(ctx, &hostname, port, "tcp_connect")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     let cache = tuki_core::dns_cache::cache(ctx)?;
     ops::spawn(ctx, async move {
         let result = async {
-            let addresses = cache.resolve(&hostname, port).await?;
+            let mut addresses = cache.resolve(&hostname, port).await?;
+            addresses.retain(|addr| {
+                tuki_core::permissions::check_resolved_net(
+                    &policy,
+                    tuki_core::permissions::PermissionKind::NetConnect,
+                    &hostname,
+                    *addr,
+                )
+                .is_ok()
+            });
+            if addresses.is_empty() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             let result = TcpStream::connect(addresses.as_slice())
                 .await
                 .and_then(Connected::new);
@@ -251,6 +276,59 @@ fn tcp_connect<'js>(ctx: Ctx<'js>, hostname: String, port: u32) -> Result<Promis
     })
 }
 
+// A native resolution token binds the checked hostname to the selected IP.
+// Node's BlockList can inspect the address without forcing a second DNS lookup
+// or granting access to an unrelated literal IP.
+#[derive(Clone)]
+struct ResolvedConnect {
+    host: String,
+    address: SocketAddr,
+}
+
+impl<'js> IntoJs<'js> for ResolvedConnect {
+    fn into_js(self, ctx: Ctx<'js>) -> Result<Value<'js>> {
+        vec![
+            self.address.ip().to_string().into_js(ctx)?,
+            (if self.address.is_ipv4() { 4u32 } else { 6u32 }).into_js(ctx)?,
+            NativeObject::new(ctx, self)?.into_js(ctx)?,
+        ]
+        .into_js(ctx)
+    }
+}
+
+#[op]
+fn tcp_resolve_connect<'js>(
+    ctx: Ctx<'js>,
+    host: String,
+    port: u32,
+    family: u32,
+) -> Result<Promise<'js>> {
+    let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
+    tuki_core::permissions::check_net_connect(ctx, &host, port, "tcp_resolve_connect")?;
+    let policy = tuki_core::permissions::current(ctx)?;
+    let cache = tuki_core::dns_cache::cache(ctx)?;
+    ops::spawn(ctx, async move {
+        let result = cache.resolve(&host, port).await.and_then(|addresses| {
+            addresses
+                .into_iter()
+                .find(|addr| {
+                    (family == 0
+                        || (family == 4 && addr.is_ipv4())
+                        || (family == 6 && addr.is_ipv6()))
+                        && tuki_core::permissions::check_resolved_net(
+                            &policy,
+                            tuki_core::permissions::PermissionKind::NetConnect,
+                            &host,
+                            *addr,
+                        )
+                        .is_ok()
+                })
+                .ok_or_else(|| io::ErrorKind::AddrNotAvailable.into())
+        });
+        Ok::<_, String>(Io(result.map(|address| ResolvedConnect { host, address })))
+    })
+}
+
 struct PendingConnect {
     cancel: watch::Sender<bool>,
     task: TaskId,
@@ -261,7 +339,9 @@ impl Drop for PendingConnect {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_with_options(
+    policy: tuki_core::permissions::PermissionsContainer,
     cache: tuki_core::dns_cache::Cache,
     host: String,
     port: u16,
@@ -269,14 +349,16 @@ async fn connect_with_options(
     local_port: u16,
     family: u32,
     attempt_timeout_ms: u32,
+    resolved: Option<SocketAddr>,
 ) -> io::Result<Connected> {
     let mut last = None;
-    let mut addresses: Vec<_> = cache
-        .resolve(&host, port)
-        .await?
-        .into_iter()
-        .filter(|address| (family != 4 || address.is_ipv4()) && (family != 6 || address.is_ipv6()))
-        .collect();
+    let mut addresses: Vec<_> = match resolved {
+        Some(address) => vec![address],
+        None => cache.resolve(&host, port).await?,
+    }
+    .into_iter()
+    .filter(|address| (family != 4 || address.is_ipv4()) && (family != 6 || address.is_ipv6()))
+    .collect();
     if attempt_timeout_ms != 0 && addresses.len() > 1 {
         // Preserve DNS order within each family and alternate families, starting
         // with the family of the first resolved address.
@@ -298,6 +380,15 @@ async fn connect_with_options(
     }
     let count = addresses.len();
     for (index, address) in addresses.into_iter().enumerate() {
+        if let Err(error) = tuki_core::permissions::check_resolved_net(
+            &policy,
+            tuki_core::permissions::PermissionKind::NetConnect,
+            &host,
+            address,
+        ) {
+            last = Some(error);
+            continue;
+        }
         let connect = async {
             let socket = if address.is_ipv4() {
                 TcpSocket::new_v4()?
@@ -358,9 +449,20 @@ fn tcp_connect_start<'js>(
     family: u32,
     referenced: bool,
     attempt_timeout_ms: u32,
+    resolved: Option<NativeObject<'js, ResolvedConnect>>,
 ) -> Result<Value<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &hostname, port, "tcp_connect_start")?;
+    let (hostname, resolved) = if let Some(resolved) = resolved {
+        let resolved = resolved.borrow()?;
+        if resolved.address.port() != port {
+            return Err(Error::type_error("Mismatched destination port"));
+        }
+        (resolved.host.clone(), Some(resolved.address))
+    } else {
+        (hostname, None)
+    };
+    tuki_core::permissions::check_net_connect(ctx, &hostname, port, "tcp_connect_start")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     let local_port =
         u16::try_from(local_port).map_err(|_| Error::range_error("Invalid local port"))?;
     let cache = tuki_core::dns_cache::cache(ctx)?;
@@ -374,7 +476,7 @@ fn tcp_connect_start<'js>(
                 tokio::select! {
                     biased;
                     _ = closed.changed() => Ok(None),
-                    result = connect_with_options(cache, hostname, port, local, local_port, family, attempt_timeout_ms) => result.map(Some),
+                    result = connect_with_options(policy, cache, hostname, port, local, local_port, family, attempt_timeout_ms, resolved) => result.map(Some),
                 }
             };
             Ok::<_, String>(Io(result))
@@ -410,11 +512,14 @@ fn tcp_bind_options<'js>(
     reuse_port: bool,
 ) -> Result<Promise<'js>> {
     let port = u16::try_from(port).map_err(|_| Error::range_error("Invalid port"))?;
-    tuki_core::permissions::check_net(ctx, &hostname, port, "tcp_bind_options")?;
+    tuki_core::permissions::check_net_listen(ctx, &hostname, port, "tcp_bind_options")?;
+    let policy = tuki_core::permissions::current(ctx)?;
     ops::spawn(ctx, async move {
         let result = async {
             let addresses = tokio::net::lookup_host((hostname.as_str(), port)).await?;
-            bind_addresses(addresses, backlog, ipv6_only, reuse_port)
+            bind_addresses(
+                &policy, &hostname, addresses, backlog, ipv6_only, reuse_port,
+            )
         }
         .await;
         Ok::<_, String>(Io(result))
@@ -1130,7 +1235,7 @@ extension! {
     name = "tcp",
     dependencies = ["encoding", "timers", "tls"],
     grants = ["node-net", "node-tls"],
-    ops = [tcp_tls_upgrade, tcp_cancel_read, tcp_bind, tcp_bind_options, tcp_connect, tcp_connect_start, tcp_connect_cancel, tcp_connect_ref, tcp_bind_path, tcp_connect_path_start, tcp_accept, tcp_listener_close, tcp_listener_ref,
+    ops = [tcp_tls_upgrade, tcp_cancel_read, tcp_bind, tcp_bind_options, tcp_connect, tcp_resolve_connect, tcp_connect_start, tcp_connect_cancel, tcp_connect_ref, tcp_bind_path, tcp_connect_path_start, tcp_accept, tcp_listener_close, tcp_listener_ref,
         tcp_hold, tcp_socket_ref, tcp_read, tcp_read_open, tcp_read_start, tcp_read_stop, tcp_write, tcp_writable, tcp_shutdown,
         tcp_close, tcp_no_delay, tcp_keep_alive],
     modules = {

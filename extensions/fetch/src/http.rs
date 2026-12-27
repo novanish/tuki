@@ -50,33 +50,91 @@ impl reqwest::dns::Resolve for CachedResolver {
     }
 }
 
+fn client_builder(cache: tuki_core::dns_cache::Cache) -> reqwest::ClientBuilder {
+    Client::builder()
+        .dns_resolver(Arc::new(CachedResolver(cache)))
+        .redirect(Policy::none())
+        .no_proxy()
+        .user_agent(format!("Tuki/{}", version::version()))
+}
+
+fn default_builder(
+    cache: tuki_core::dns_cache::Cache,
+) -> std::result::Result<reqwest::ClientBuilder, String> {
+    let mut builder = client_builder(cache);
+    // The default roots, and the certificates of NODE_EXTRA_CA_CERTS as in Node.
+    for certificate in tuki_tls::extra_ca_certificates() {
+        let certificate = reqwest::Certificate::from_der(certificate).map_err(|e| e.to_string())?;
+        builder = builder.add_root_certificate(certificate);
+    }
+    Ok(builder)
+}
+
 fn client(ctx: Ctx<'_>) -> Result<Client> {
     let cache = tuki_core::dns_cache::cache(ctx)?;
     state::with_state(ctx, |state| {
         let mut client = state.get_mut::<FetchClient>()?;
         if client.0.is_none() {
-            let mut builder = Client::builder()
-                .dns_resolver(Arc::new(CachedResolver(cache)))
-                .redirect(Policy::none())
-                .no_proxy()
-                .user_agent(format!("Tuki/{}", version::version()));
-
-            // The default roots, and the certificates of NODE_EXTRA_CA_CERTS as in Node.
-            for certificate in tuki_tls::extra_ca_certificates() {
-                let certificate = reqwest::Certificate::from_der(certificate)
-                    .map_err(|error| Error::type_error(error.to_string()))?;
-
-                builder = builder.add_root_certificate(certificate);
-            }
-
             client.0 = Some(
-                builder
+                default_builder(cache)
+                    .map_err(Error::type_error)?
                     .build()
                     .map_err(|error| Error::type_error(error.to_string()))?,
             );
         }
         Ok(client.0.as_ref().unwrap().clone())
     })
+}
+
+struct ClientOptions {
+    cache: tuki_core::dns_cache::Cache,
+    tls: Option<(tuki_tls::Config, u32)>,
+}
+
+impl ClientOptions {
+    fn builder(&self) -> std::result::Result<reqwest::ClientBuilder, String> {
+        if let Some((tls, timeout)) = &self.tls {
+            let config = tls.client().map_err(|e| e.to_string())?;
+            Ok(client_builder(self.cache.clone())
+                .connect_timeout(std::time::Duration::from_millis(u64::from(*timeout)))
+                .use_preconfigured_tls((*config).clone()))
+        } else {
+            default_builder(self.cache.clone())
+        }
+    }
+
+    async fn restricted(
+        &self,
+        url: &Url,
+        policy: &tuki_core::permissions::PermissionsContainer,
+    ) -> std::result::Result<Client, String> {
+        let host = url.host_str().ok_or("Missing HTTP host")?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = url.port_or_known_default().ok_or("Missing HTTP port")?;
+        let mut addresses = self
+            .cache
+            .resolve(host, port)
+            .await
+            .map_err(|e| e.to_string())?;
+        addresses.retain(|address| {
+            tuki_core::permissions::check_resolved_net(
+                policy,
+                tuki_core::permissions::PermissionKind::NetConnect,
+                host,
+                *address,
+            )
+            .is_ok()
+        });
+        if addresses.is_empty() {
+            return Err("No permitted HTTP connection address".into());
+        }
+        // Pin the checked addresses for this request. A second DNS lookup or
+        // pooled connection must not circumvent an address-specific denial.
+        self.builder()?
+            .resolve_to_addrs(host, &addresses)
+            .build()
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Default)]
@@ -439,7 +497,7 @@ fn net_descriptor(
     use tuki_core::permissions::{PermissionDescriptor, PermissionKind};
     let host = url.host_str().ok_or("Missing HTTP host")?;
     let port = url.port_or_known_default().ok_or("Missing HTTP port")?;
-    PermissionDescriptor::new(PermissionKind::Net, &format!("{host}:{port}"))
+    PermissionDescriptor::new(PermissionKind::NetConnect, &format!("{host}:{port}"))
         .map_err(|error| error.to_string())
 }
 
@@ -447,6 +505,7 @@ struct RedirectOptions {
     mode: String,
     permission: tuki_core::permissions::PermissionsContainer,
     origin: (Option<String>, Vec<tuki_core::permissions::PermissionFrame>),
+    client_options: ClientOptions,
 }
 
 async fn request(
@@ -462,6 +521,7 @@ async fn request(
         mode: redirect,
         permission,
         origin,
+        client_options,
     } = redirect;
     let mut urls = vec![serialized_url(&url)];
     // The transport owns framing. Do not allow contradictory length or transfer encodings.
@@ -481,6 +541,13 @@ async fn request(
     }
 
     loop {
+        let restricted;
+        let client = if permission.allows_all(tuki_core::permissions::PermissionKind::NetConnect) {
+            &client
+        } else {
+            restricted = client_options.restricted(&url, &permission).await?;
+            &restricted
+        };
         let mut outgoing = client
             .request(method.clone(), url.clone())
             .headers(headers.clone());
@@ -518,7 +585,7 @@ async fn request(
             .map_err(|_| "Invalid redirect location".to_owned())?;
         let next = url.join(location).map_err(|error| error.to_string())?;
         validate_url(&next)?;
-        if !permission.allows_all(tuki_core::permissions::PermissionKind::Net) {
+        if !permission.allows_all(tuki_core::permissions::PermissionKind::NetConnect) {
             let descriptor = net_descriptor(&next)?;
             let policy = permission.clone();
             let origin = origin.clone();
@@ -626,25 +693,29 @@ pub fn fetch_send<'js>(
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Error::type_error("Missing HTTP port"))?;
-        tuki_core::permissions::check_net(ctx, host, port, "fetch")?;
+        tuki_core::permissions::check_net_connect(ctx, host, port, "fetch")?;
         tuki_core::permissions::origin(ctx, "fetch redirect")
     } else {
         (None, Vec::new())
     };
     let body = body.map(|bytes| Bytes::from(bytes.0));
     let tls: Option<NativeObject<'js, tuki_tls::Config>> = options.get("tls")?;
-    let client = if let Some(tls) = tls {
-        let config = tls.borrow()?.client()?;
-        let timeout: u32 = options.get("tlsTimeout")?;
-        let cache = tuki_core::dns_cache::cache(ctx)?;
-        // Custom trust and identity must not share the default client pool.
-        Client::builder()
-            .dns_resolver(Arc::new(CachedResolver(cache)))
-            .redirect(Policy::none())
-            .no_proxy()
-            .user_agent(format!("Tuki/{}", version::version()))
-            .connect_timeout(std::time::Duration::from_millis(u64::from(timeout)))
-            .use_preconfigured_tls((*config).clone())
+    let tls = tls
+        .map(|tls| -> Result<_> {
+            let config = tls.borrow()?.clone();
+            config.client()?;
+            let timeout: u32 = options.get("tlsTimeout")?;
+            Ok((config, timeout))
+        })
+        .transpose()?;
+    let client_options = ClientOptions {
+        cache: tuki_core::dns_cache::cache(ctx)?,
+        tls,
+    };
+    let client = if client_options.tls.is_some() {
+        client_options
+            .builder()
+            .map_err(Error::type_error)?
             .build()
             .map_err(|e| Error::type_error(e.to_string()))?
     } else {
@@ -657,7 +728,7 @@ pub fn fetch_send<'js>(
         tokio::select! {
             biased;
             _ = abort.notify.notified() => Err("Fetch aborted".to_owned()),
-            result = request(client, url, method, headers, body, replayable, RedirectOptions { mode: redirect, permission, origin }) => result,
+            result = request(client, url, method, headers, body, replayable, RedirectOptions { mode: redirect, permission, origin, client_options }) => result,
         }
     })
 }

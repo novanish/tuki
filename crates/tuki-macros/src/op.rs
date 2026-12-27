@@ -194,6 +194,8 @@ fn permission_checks(
             "read" => "Read",
             "write" => "Write",
             "net" => "Net",
+            "net_connect" => "NetConnect",
+            "net_listen" => "NetListen",
             "env" => "Env",
             "run" => "Run",
             "sys" => "Sys",
@@ -211,8 +213,8 @@ fn permission_checks(
             [resource] if !matches!(kind, "Worker" | "Inspector") => {
                 quote!(#core::permissions::check_resource(__tuki_ctx, #permission, ::core::convert::AsRef::<str>::as_ref(&#resource), #api)?;)
             }
-            [host, port] if kind == "Net" => {
-                quote!(#core::permissions::check_net(__tuki_ctx, ::core::convert::AsRef::<str>::as_ref(&#host), #port, #api)?;)
+            [host, port] if matches!(kind, "Net" | "NetConnect" | "NetListen") => {
+                quote!(#core::permissions::check_net_kind(__tuki_ctx, #permission, ::core::convert::AsRef::<str>::as_ref(&#host), #port, #api)?;)
             }
             _ => {
                 return Err(syn::Error::new_spanned(
