@@ -6,12 +6,14 @@ declare module 'tuki:fs/ops' {
         bytes: Uint8Array,
         flags: number,
         mode: number,
+        flush: boolean,
     ): void;
     export function writeFileAsync(
         path: string,
         bytes: Uint8Array,
         flags: number,
         mode: number,
+        flush: boolean,
     ): Promise<void>;
     export function pathSync(
         operation: number,
