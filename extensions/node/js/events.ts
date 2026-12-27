@@ -4,11 +4,13 @@ import {
     invalidArgType,
     outOfRange,
     validateFunction,
+    validateObject,
     validateString,
 } from 'tuki:node/errors';
 import { queueNextTick } from 'tuki:node/ops';
 import { queueMicrotask } from 'tuki:core/microtasks';
 import { isAbortSignal, isEventTarget, signalState, targetState } from 'tuki:events/interfaces';
+import type { AbortSignal } from 'tuki:events/interfaces';
 import { addAbortListenerToSignal, removeAbortListenerFromSignal } from 'tuki:events/algorithms';
 import { activeDomain, domainsEnabled } from 'tuki:node/domain-context';
 import { inspect } from 'tuki:node/inspect';
@@ -546,7 +548,7 @@ function abortError(signal: AbortSignal) {
         cause: unknown;
     };
     error.name = 'AbortError';
-    error.cause = signal.reason;
+    error.cause = signalState(signal).reason;
     return error;
 }
 
@@ -575,49 +577,65 @@ function removeAgnosticListener(emitter: any, name: any, listener: Function): vo
 export function once(
     emitter: any,
     name: string | symbol,
-    options?: { signal?: AbortSignal },
+    options: { signal?: AbortSignal } = {},
 ): Promise<unknown[]> {
     return new PromiseCtor((resolve, reject) => {
-        const signal = options?.signal;
-        if (signal?.aborted) {
+        validateObject(options, 'options');
+        const signal = options.signal;
+        if (signal !== undefined && !isAbortSignal(signal)) {
+            throw invalidArgType('options.signal', 'an instance of AbortSignal', signal);
+        }
+        if (signal !== undefined && signalState(signal).aborted) {
             reject(abortError(signal));
             return;
         }
         // EventTargets have no 'error' event semantics, so only emitters with `once` get
         // an error listener, as in Node.
         const watchErrors = name !== 'error' && typeof emitter.once === 'function';
+        let settled = false;
         function listener(...args: unknown[]) {
+            settled = true;
             if (watchErrors && typeof emitter.removeListener === 'function') {
                 emitter.removeListener('error', error);
             }
-            signal?.removeEventListener('abort', aborted);
+            if (signal !== undefined) removeAbortListenerFromSignal(signal, aborted);
             resolve(args);
         }
         function error(reason: unknown) {
+            settled = true;
             removeAgnosticListener(emitter, name, listener);
-            signal?.removeEventListener('abort', aborted);
+            if (signal !== undefined) removeAbortListenerFromSignal(signal, aborted);
             reject(reason);
         }
         function aborted() {
+            if (settled) return;
+            settled = true;
             removeAgnosticListener(emitter, name, listener);
             if (watchErrors) removeAgnosticListener(emitter, 'error', error);
             reject(abortError(signal!));
         }
         addAgnosticListener(emitter, name, listener, true);
-        if (watchErrors) emitter.once('error', error);
-        signal?.addEventListener('abort', aborted, { once: true });
+        if (watchErrors && !settled) emitter.once('error', error);
+        if (signal !== undefined && !settled) {
+            if (signalState(signal).aborted) aborted();
+            else addAbortListenerToSignal(signal, aborted);
+        }
     });
 }
 
 export function on(
     emitter: any,
     name: string | symbol,
-    options?: { signal?: AbortSignal; close?: (string | symbol)[] },
+    options: { signal?: AbortSignal; close?: (string | symbol)[] } = {},
 ) {
+    validateObject(options, 'options');
     const values: unknown[][] = [];
     const waiting: { resolve: Function; reject: Function }[] = [];
-    const signal = options?.signal;
-    const close = options?.close ?? [];
+    const signal = options.signal;
+    if (signal !== undefined && !isAbortSignal(signal)) {
+        throw invalidArgType('options.signal', 'an instance of AbortSignal', signal);
+    }
+    const close = options.close ?? [];
     let ended = false;
     let failed = false;
     let failure: unknown;
@@ -634,7 +652,7 @@ export function on(
         removeListener(name, listener);
         if (node && name !== 'error') removeListener('error', error);
         for (let i = 0; i < close.length; i++) removeListener(close[i], finish);
-        signal?.removeEventListener('abort', aborted);
+        if (signal !== undefined) removeAbortListenerFromSignal(signal, aborted);
         while (waiting.length)
             ArrayPrototypeShift(waiting).resolve({ value: undefined, done: true });
     }
@@ -648,13 +666,16 @@ export function on(
         finish();
     }
     function aborted() {
-        error(abortError(signal!));
+        if (!ended) error(abortError(signal!));
     }
-    if (signal?.aborted) throw abortError(signal);
+    if (signal !== undefined && signalState(signal).aborted) throw abortError(signal);
     addListener(name, listener);
     if (node && name !== 'error') addListener('error', error);
     for (let i = 0; i < close.length; i++) addListener(close[i], finish);
-    signal?.addEventListener('abort', aborted, { once: true });
+    if (signal !== undefined && !ended) {
+        if (signalState(signal).aborted) aborted();
+        else addAbortListenerToSignal(signal, aborted);
+    }
     return {
         next() {
             if (values.length)
