@@ -2,6 +2,7 @@
 import ctypes
 import os
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -11,6 +12,29 @@ import unittest
 
 BINARY = sys.argv.pop(1)
 PROMPT = b"[y/A/n/N] > "
+
+
+# ConPTY redraws the screen and may represent a trailing prompt space
+# by clearing the rest of the line or repositioning the cursor. Match only
+# complete redraw sequences so a pipe read can split them at any byte.
+CONPTY_REDRAW = re.compile(rb"\x1b\[(?:\?25[hl]|[0-9;]*[HKm]|[0-9;]+[CG])")
+
+
+def conpty_text(data):
+    # Keep other controls (especially ED 2) visible to the injection test.
+    data = re.sub(rb">(?=\x1b\[(?:K|0K|\d+;\d+H|\?25h))", b"> ", data)
+    return CONPTY_REDRAW.sub(b"", data)
+
+
+class ConptyOutput(unittest.TestCase):
+    def test_redrawn_prompts_and_result(self):
+        output = b"\x1b[?25l>\x1b[K\r\n\x1b[K\x1b[2;3H\x1b[?25h"
+        for split in range(len(output) + 1):
+            pending = conpty_text(output[:split])
+            self.assertEqual(conpty_text(pending + output[split:]), b"> \r\n")
+        self.assertEqual(conpty_text(b"[y/A/n/N] >\x1b[?25h"), PROMPT)
+        self.assertEqual(conpty_text(b"\r\n\x1b[?25l42\x1b[K\r\n"), b"\r\n42\r\n")
+        self.assertEqual(conpty_text(b"evil\x1b[2J"), b"evil\x1b[2J")
 
 
 class Terminal:
@@ -54,6 +78,8 @@ class Terminal:
             if data is None:
                 raise AssertionError(f"Terminal closed waiting for {marker!r}: {self.pending!r}")
             self.pending += data
+            if os.name == "nt":
+                self.pending = conpty_text(self.pending)
         end = self.pending.index(marker) + len(marker)
         result, self.pending = self.pending[:end], self.pending[end:]
         return result
