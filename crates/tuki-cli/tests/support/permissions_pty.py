@@ -18,6 +18,7 @@ PROMPT = b"[y/A/n/N] > "
 # by clearing the rest of the line or repositioning the cursor. Match only
 # complete redraw sequences so a pipe read can split them at any byte.
 CONPTY_REDRAW = re.compile(rb"\x1b\[(?:\?25[hl]|[0-9;]*[HKm]|[0-9;]+[CG])")
+CONPTY_PERMISSION_PROMPT = re.compile(rb"\[y/A/n/N\][ \r\n]*>")
 
 
 def conpty_text(data):
@@ -28,6 +29,19 @@ def conpty_text(data):
 def conpty_marker(marker):
     # Blank cells at the end of a row need not be transmitted at all.
     return marker.rstrip(b" ") if marker in (b"> ", PROMPT) else marker
+
+
+def marker_end(data, marker, windows=False):
+    if windows and marker == PROMPT:
+        # ConPTY can redraw the input cursor after blank screen rows. Require both
+        # the choices and cursor, without removing whitespace from other output.
+        match = CONPTY_PERMISSION_PROMPT.search(data)
+        return match.end() if match else None
+
+    if windows:
+        marker = conpty_marker(marker)
+    start = data.find(marker)
+    return start + len(marker) if start >= 0 else None
 
 
 class ConptyOutput(unittest.TestCase):
@@ -41,6 +55,36 @@ class ConptyOutput(unittest.TestCase):
         self.assertEqual(conpty_marker(b"other "), b"other ")
         self.assertEqual(conpty_text(b"\r\n\x1b[?25l42\x1b[K\r\n"), b"\r\n42\r\n")
         self.assertEqual(conpty_text(b"evil\x1b[2J"), b"evil\x1b[2J")
+
+    def test_permission_prompt_redrawn_across_rows_and_reads(self):
+        for gap in [b" ", b"\r\n", b"\r\n" * 50 + b" "]:
+            with self.subTest(gap=gap):
+                prompt = b"[y/A/n/N]" + gap + b">"
+                output = b"\x1b[?25l" + prompt + b"\x1b[?25h"
+                for split in range(len(output) + 1):
+                    pending = conpty_text(output[:split])
+                    pending = conpty_text(pending + output[split:])
+                    self.assertEqual(marker_end(pending, PROMPT, windows=True), len(prompt))
+
+    def test_permission_prompt_requires_the_choices_and_cursor(self):
+        for output in [
+            b"[y/A/n/N]",
+            b">",
+            b"[y/n] >",
+            b"[y/A/n/N] unrelated >",
+            b"[y/A/n/N]\x1b[2J>",
+        ]:
+            with self.subTest(output=output):
+                self.assertIsNone(marker_end(conpty_text(output), PROMPT, windows=True))
+
+    def test_prompt_match_preserves_following_output_and_posix_spacing(self):
+        prompt = b"[y/A/n/N]\r\n\r\n >"
+        output = prompt + b"\r\nERR_ACCESS_DENIED\r\n> "
+        end = marker_end(output, PROMPT, windows=True)
+        self.assertEqual(output[end:], b"\r\nERR_ACCESS_DENIED\r\n> ")
+        self.assertIsNone(marker_end(output, PROMPT))
+        self.assertEqual(marker_end(PROMPT, PROMPT), len(PROMPT))
+        self.assertIsNone(marker_end(b"value\r\n\r\n42", b"value42", windows=True))
 
 
 class Terminal:
@@ -72,10 +116,9 @@ class Terminal:
             self.output.put(None)
 
     def until(self, marker):
-        if os.name == "nt":
-            marker = conpty_marker(marker)
         deadline = time.monotonic() + 15
-        while marker not in self.pending:
+        end = marker_end(self.pending, marker, windows=os.name == "nt")
+        while end is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AssertionError(f"Timed out waiting for {marker!r}: {self.pending[-4000:]!r}")
@@ -88,7 +131,7 @@ class Terminal:
             self.pending += data
             if os.name == "nt":
                 self.pending = conpty_text(self.pending)
-        end = self.pending.index(marker) + len(marker)
+            end = marker_end(self.pending, marker, windows=os.name == "nt")
         result, self.pending = self.pending[:end], self.pending[end:]
         return result
 
