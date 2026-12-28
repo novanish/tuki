@@ -1120,8 +1120,13 @@ impl EventLoop {
 
         let inspector = engine.with(crate::inspector::current);
         loop {
-            if let Some(inspector) = &inspector {
-                engine.with(|ctx| inspector.poll(ctx, None, false));
+            if inspector.is_some() {
+                engine.with(|ctx| {
+                    if let Some(debugger) = ctx.vm().debugger() {
+                        // Use the engine's evaluation guard outside bytecode dispatch too.
+                        debugger.poll_host(ctx.vm());
+                    }
+                });
             }
             if (preload && main_completed.get()) || self.exit_requested().is_some() {
                 break;

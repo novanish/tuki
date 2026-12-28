@@ -27,6 +27,8 @@
       "tuki:node/domain-context": ["./extensions/node/js/internal/domain_context.ts"],
       "node:punycode": ["./extensions/node/js/punycode.ts"],
       "punycode": ["./extensions/node/js/punycode.ts"],
+      "tuki:node-sqlite/storage-inspector": ["./extensions/node/js/sqlite/storage_inspector.ts"],
+      "tuki:node-sqlite/handles": ["./extensions/node/js/sqlite/handles.ts"],
       "tuki:node-sqlite/storage": ["./extensions/node/js/sqlite/storage.ts"],
       "tuki:node/bootstrap": ["./extensions/node/js/internal/bootstrap.ts"],
       "tuki:node/errors": ["./extensions/node/js/inspect/errors.ts"],

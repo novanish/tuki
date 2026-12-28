@@ -1,5 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
+import { processConfig } from 'tuki:node/ops';
 import { primordials } from 'tuki:core/primordials';
+import { databaseHandle } from 'tuki:node-sqlite/handles';
+import {
+    sqliteExec,
+    sqlitePrepare,
+    sqliteExecute,
+    sqliteStatementClose,
+} from 'tuki:node-sqlite/ops';
 
 const {
     ObjectDefineProperty,
@@ -24,7 +32,31 @@ const {
     Number,
     ArrayPrototypePush,
     ArrayPrototypeIncludes,
+    StringPrototypeStartsWith,
+    StringPrototypeSlice,
 } = primordials;
+// ProcessConfig is host-owned. Public process.execArgv mutations do not change it.
+const args = processConfig().execArgv;
+export let localStoragePath: string | undefined;
+for (let i = 0; i < args.length; i++) {
+    if (StringPrototypeStartsWith(args[i], '--localstorage-file='))
+        localStoragePath = StringPrototypeSlice(args[i], '--localstorage-file='.length);
+    else if (args[i] === '--localstorage-file' && i + 1 < args.length) localStoragePath = args[++i];
+}
+let sessionValue: Storage | undefined;
+let localValue: Storage | undefined;
+
+export function globalStorage(kind: string): Storage {
+    if (kind === 'sessionStorage') return (sessionValue ??= createStorage(':memory:'));
+    if (kind !== 'localStorage') {
+        throw new DOMException('Unknown storage type', 'NotSupportedError');
+    }
+    if (localStoragePath === undefined || localStoragePath === '') {
+        throw new DOMException('localStorage requires --localstorage-file', 'SecurityError');
+    }
+    return (localValue ??= createStorage(localStoragePath));
+}
+
 const token = ObjectFreeze({});
 const stores = new WeakMap<object, DatabaseSync>();
 const quota = 10 * 1024 * 1024;
@@ -40,31 +72,33 @@ function text(value: unknown): string {
     if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
     return String(value);
 }
-function get(db: DatabaseSync, sql: string, ...args: any[]): any {
-    const stmt = db.prepare(sql);
+function query(db: DatabaseSync, sql: string, args: unknown[], mode: number): any {
+    const statement = sqlitePrepare(databaseHandle(db), sql, false);
     try {
-        return stmt.get(...args);
+        return sqliteExecute(statement, [], [], args, true, false, false, false, false, mode);
     } finally {
-        stmt.close();
+        sqliteStatementClose(statement);
     }
 }
-function run(db: DatabaseSync, sql: string, ...args: any[]): void {
-    const stmt = db.prepare(sql);
-    try {
-        stmt.run(...args);
-    } finally {
-        stmt.close();
-    }
+function get(db: DatabaseSync, sql: string, ...args: unknown[]): any {
+    return query(db, sql, args, 1);
+}
+function run(db: DatabaseSync, sql: string, ...args: unknown[]): void {
+    query(db, sql, args, 2);
+}
+function exec(db: DatabaseSync, sql: string): void {
+    sqliteExec(databaseHandle(db), sql);
 }
 function read(db: DatabaseSync, key: string): string | null {
     const row = get(db, 'SELECT value FROM tuki_web_storage WHERE key = ?', JSONStringify(key));
     return row === undefined ? null : JSONParse(row.value);
 }
-function write(db: DatabaseSync, key: string, value: string): void {
+function write(db: DatabaseSync, key: string, value: string, oldName?: string): void {
     const encoded = JSONStringify(key);
     const size = (key.length + value.length) * 2;
-    db.exec('BEGIN IMMEDIATE');
+    exec(db, 'BEGIN IMMEDIATE');
     try {
+        if (oldName !== undefined && oldName !== key) remove(db, oldName);
         const row = get(
             db,
             'SELECT COALESCE(SUM(size),0) AS total FROM tuki_web_storage WHERE key != ?',
@@ -79,9 +113,9 @@ function write(db: DatabaseSync, key: string, value: string): void {
             JSONStringify(value),
             size,
         );
-        db.exec('COMMIT');
+        exec(db, 'COMMIT');
     } catch (error) {
-        db.exec('ROLLBACK');
+        exec(db, 'ROLLBACK');
         throw error;
     }
 }
@@ -89,16 +123,13 @@ function remove(db: DatabaseSync, key: string): void {
     run(db, 'DELETE FROM tuki_web_storage WHERE key = ?', JSONStringify(key));
 }
 function keys(db: DatabaseSync): string[] {
-    const stmt = db.prepare('SELECT key FROM tuki_web_storage ORDER BY rowid');
-    try {
-        const rows = stmt.all() as { key: string }[];
-        const names: string[] = [];
-        for (let i = 0; i < rows.length; i++) ArrayPrototypePush(names, JSONParse(rows[i].key));
-        return names;
-    } finally {
-        stmt.close();
-    }
+    const rows = query(db, 'SELECT key FROM tuki_web_storage ORDER BY rowid', [], 0);
+    const names: string[] = [];
+    for (let i = 0; i < rows.length; i++) ArrayPrototypePush(names, JSONParse(rows[i].key));
+    return names;
 }
+
+export { dbFor, exec, query, remove, write };
 
 export class Storage {
     constructor(key?: object) {
@@ -137,7 +168,7 @@ export class Storage {
         remove(db, text(key));
     }
     clear(): void {
-        dbFor(this).exec('DELETE FROM tuki_web_storage');
+        exec(dbFor(this), 'DELETE FROM tuki_web_storage');
     }
 }
 const members = ['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear'];
@@ -150,7 +181,8 @@ ObjectDefineProperty(Storage.prototype, SymbolToStringTag, {
 
 export function createStorage(path: string): Storage {
     const db = new DatabaseSync(path, { timeout: 5000 });
-    db.exec(
+    exec(
+        db,
         'CREATE TABLE IF NOT EXISTS tuki_web_storage (key TEXT UNIQUE NOT NULL, value TEXT NOT NULL, size INTEGER NOT NULL)',
     );
     const target = new Storage(token);

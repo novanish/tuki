@@ -1,13 +1,16 @@
 //! RDP actor forms follow Ladybird's LibDevTools actors. Browser-only actors are
 //! deliberately absent. Actor names and remote handles belong to one connection.
 
+#[path = "rdp_storage.rs"]
+mod storage;
+
 use super::rdp_values;
 use super::{
     Inspector,
     backend::{self, Handles},
     transport::Peer,
 };
-use crate::values::Ctx;
+use crate::values::{Ctx, Function, Persistent, Promise, Value};
 use base64::Engine as _;
 use libjs_sys::libjs_rust::api::{
     self, DebuggerPauseInfo, PauseOnExceptions, PauseReason, ResumeMode, Utf16View,
@@ -27,6 +30,13 @@ pub(super) fn timestamp() -> u64 {
 }
 
 type Response = Result<Option<Json>, (&'static str, String)>;
+
+struct PendingEvaluation {
+    id: String,
+    input: String,
+    promise: Persistent,
+    wrapped: bool,
+}
 
 #[derive(Clone, Copy)]
 struct Request<'a> {
@@ -61,6 +71,8 @@ pub(super) struct Session {
     memory_attached: bool,
     target_watched: bool,
     heap_graph: Option<super::memory::HeapGraph>,
+    heap_snapshot: Option<(String, Arc<[u8]>)>,
+    next_snapshot: u64,
     legacy_console: bool,
     legacy_thread: bool,
     next_iterator: u64,
@@ -69,6 +81,10 @@ pub(super) struct Session {
     blackboxed: HashSet<String>,
     pause_points: HashMap<String, HashMap<(u32, u32), u8>>,
     condition_error: Option<Json>,
+    paused_state: Option<Json>,
+    pause_resource_sent: bool,
+    evaluations: Vec<PendingEvaluation>,
+    storage: storage::Stores,
 }
 
 impl Session {
@@ -89,6 +105,8 @@ impl Session {
             ignore_caught: true,
             memory_attached: false,
             heap_graph: None,
+            heap_snapshot: None,
+            next_snapshot: 1,
             target_watched: false,
             legacy_console: false,
             legacy_thread: false,
@@ -98,6 +116,10 @@ impl Session {
             blackboxed: HashSet::new(),
             pause_points: HashMap::new(),
             condition_error: None,
+            paused_state: None,
+            pause_resource_sent: false,
+            evaluations: Vec::new(),
+            storage: storage::Stores::default(),
         }
     }
 
@@ -150,7 +172,7 @@ impl Session {
                 "navigation": false,
                 "supportsTopLevelTargetFlag": true,
                 "watchpoints": false,
-                "heapSnapshots": false,
+                "heapSnapshots": true,
             },
         })
     }
@@ -209,6 +231,7 @@ impl Session {
             self.resource("source", sources);
             self.sent_sources = count;
         }
+        self.flush_storage(inspector, ctx);
         if self.target_watched && self.resources.contains("console-message") || self.legacy_console
         {
             let console = inspector.console.borrow();
@@ -225,15 +248,20 @@ impl Session {
                 if self.resources.contains("console-message") {
                     let mut message = message.clone();
                     message["resourceType"] = json!("console-message");
-                    self.resource(
-                        "console-message",
-                        vec![json!({"resourceType":"console-message","message":message})],
-                    );
+                    self.resource("console-message", vec![message]);
                 }
             }
             self.sent_console = console
                 .last()
                 .map_or(self.sent_console, |(sequence, _)| *sequence);
+        }
+        if self.target_watched
+            && self.resources.contains("thread-state")
+            && !self.pause_resource_sent
+            && let Some(state) = &self.paused_state
+        {
+            self.resource("thread-state", vec![state.clone()]);
+            self.pause_resource_sent = true;
         }
     }
 
@@ -334,6 +362,10 @@ impl Session {
             "breakpoints" => self.breakpoints_request(inspector, ctx, request),
             "console" => self.console_request(inspector, ctx, pause, request),
             "memory" => self.memory_request(ctx, request),
+            "heapSnapshotFile" => self.heap_snapshot_request(request),
+            "localStorage" | "sessionStorage" if self.storage.contains(actor) => {
+                self.storage_request(ctx, request)
+            }
             _ if actor.starts_with("source") => self.source_request(inspector, pause, request),
             _ if self.frame_index(actor).is_some() => self.frame_request(ctx, pause, request),
             _ if self.environments.contains_key(actor) => self.environment_request(request),
@@ -350,8 +382,7 @@ impl Session {
         match request.method {
             "connect" => {}
             "getRoot" => {
-                response =
-                    json!({"selected":0,"deviceActor":"device","preferenceActor":"preference"})
+                response = json!({"selected":0,"deviceActor":"device","preferenceActor":"preference","heapSnapshotFileActor":"heapSnapshotFile"})
             }
             "listTabs" => response = json!({"tabs":[self.tab(inspector)]}),
             "getTab" if packet["browserId"] == 1 => response = json!({"tab":self.tab(inspector)}),
@@ -404,6 +435,8 @@ impl Session {
                             "source": true,
                             "thread-state": true,
                             "console-message": true,
+                            "local-storage": true,
+                            "session-storage": true,
                             "error-message": false,
                             "document-event": false,
                         },
@@ -467,8 +500,12 @@ impl Session {
                 self.iterators.clear();
                 self.environments.clear();
                 self.heap_graph = None;
+                self.heap_snapshot = None;
+                self.evaluations.clear();
+                self.storage = storage::Stores::default();
                 self.sent_sources = 0;
                 self.sent_console = 0;
+                self.pause_resource_sent = false;
             }
             "watchResources" | "unwatchResources" => {
                 let kinds = packet["resourceTypes"]
@@ -478,8 +515,22 @@ impl Session {
                     let kind = kind
                         .as_str()
                         .ok_or_else(|| bad("Resource type must be a string"))?;
-                    if !["source", "thread-state", "console-message"].contains(&kind) {
+                    if ![
+                        "source",
+                        "thread-state",
+                        "console-message",
+                        "local-storage",
+                        "session-storage",
+                    ]
+                    .contains(&kind)
+                    {
                         return Err(("unsupported", format!("Resource {kind} is unavailable")));
+                    }
+                }
+                if method == "watchResources" {
+                    for kind in kinds {
+                        self.check_storage(ctx, kind.as_str().unwrap_or_default())
+                            .map_err(|error| ("storageError", error))?;
                     }
                 }
                 for kind in kinds {
@@ -496,12 +547,16 @@ impl Session {
                         if kind == "thread-state" && !self.legacy_thread {
                             self.detach_owner(inspector, ctx);
                         }
+                        if kind == "thread-state" {
+                            self.pause_resource_sent = false;
+                        }
                         if kind == "source" {
                             self.sent_sources = 0;
                         }
                         if kind == "console-message" {
                             self.sent_console = 0;
                         }
+                        self.storage.unwatch(kind);
                     }
                 }
                 self.send(actor, response);
@@ -518,19 +573,15 @@ impl Session {
         let mut response = json!({});
         match request.method {
             "isJavascriptEnabled" => response = json!({"javascriptEnabled":true}),
-            "updateConfiguration"
-                if packet["configuration"]
-                    .as_object()
-                    .is_some_and(|configuration| configuration.is_empty()) =>
-            {
+            "updateConfiguration" => {
+                if !packet["configuration"].is_object() {
+                    return Err(("badParameterType", "configuration must be an object".into()));
+                }
+                // Firefox sends browser preferences at startup even when supportedOptions is
+                // empty. Its actor filters unsupported keys and returns only applied settings.
                 response = json!({"configuration":{}});
             }
-            _ => {
-                return Err((
-                    "unsupported",
-                    "Browser target configuration is unavailable".into(),
-                ));
-            }
+            _ => return Err(request.unsupported()),
         }
         Ok(Some(response))
     }
@@ -560,7 +611,9 @@ impl Session {
                     ]
                     .contains(&key.as_str())
                     {
-                        return Err(("unsupported", format!("Thread option {key} is unavailable")));
+                        // Firefox also sends stack-history and browser UI preferences. Follow
+                        // its configuration actor by filtering options this runtime cannot apply.
+                        continue;
                     }
                     if !value.is_boolean() && !value.is_null() {
                         return Err(bad("Thread options must be boolean or null"));
@@ -642,6 +695,14 @@ impl Session {
             "attach" => {
                 self.claim(inspector).map_err(|e| wrong(&e))?;
                 self.legacy_thread = true;
+                if let Some(state) = &self.paused_state {
+                    self.send(
+                        "thread",
+                        json!({
+                            "type": "paused", "why": state["why"], "frame": state["frame"],
+                        }),
+                    );
+                }
             }
             "detach" => {
                 self.detach_owner(inspector, ctx);
@@ -856,6 +917,17 @@ impl Session {
                 self.sent_console = 0;
             }
             "evaluateJSAsync" | "evaluateJS" => {
+                if !packet["mapped"].is_null() && !packet["mapped"].is_object() {
+                    return Err(bad("mapped must be an object"));
+                }
+                for key in ["await", "awaitResultWrapped"] {
+                    if !packet["mapped"][key].is_null() && !packet["mapped"][key].is_boolean() {
+                        return Err(bad("Mapped await options must be booleans"));
+                    }
+                }
+                if !packet["frameActor"].is_null() && !packet["frameActor"].is_string() {
+                    return Err(bad("frameActor must be a string"));
+                }
                 if packet["eager"].as_bool().unwrap_or(false) {
                     return Err((
                         "unsupported",
@@ -876,9 +948,16 @@ impl Session {
                 if frame.is_some() && pause.is_none() {
                     return Err(wrong("Frame evaluation requires a pause"));
                 }
+                if self.evaluations.len() >= 64 {
+                    return Err((
+                        "resourceLimit",
+                        "At most 64 console evaluations may wait for promises".into(),
+                    ));
+                }
                 let id = format!("evaluation{}", self.next_evaluation);
                 self.next_evaluation += 1;
-                if method == "evaluateJSAsync" {
+                let asynchronous = method == "evaluateJSAsync";
+                if asynchronous {
                     self.send(actor, json!({"resultID":id}));
                 }
                 let result = backend::evaluate(ctx, pause, frame, text);
@@ -886,23 +965,39 @@ impl Session {
                     Ok(value) => (value, false),
                     Err(error) => (error.value(), true),
                 };
-                let grip = rdp_values::grip(
-                    self.handles
-                        .describe(ctx, value, frame.is_some())
-                        .map_err(|e| ("resourceLimit", e))?,
-                );
-                let result = json!({
-                    "type": "evaluationResult",
-                    "timestamp": timestamp(),
-                    "resultID": id,
-                    "input": text,
-                    "result": if thrown { Json::Null } else { grip.clone() },
-                    "exception": if thrown { grip } else { Json::Null },
-                    "hasException": thrown,
-                    "exceptionMessage": null,
-                    "helperResult": null,
-                });
-                if method == "evaluateJSAsync" {
+                if asynchronous
+                    && !thrown
+                    && packet["mapped"]["await"] == true
+                    && let Some(promise) = Promise::from_value(Value::from_raw(ctx, value))
+                {
+                    let weak =
+                        super::current(ctx).map(|inspector| std::rc::Rc::downgrade(&inspector));
+                    let settled =
+                        Function::new(ctx, "inspectorEvaluationSettled", 0, move |args| {
+                            if let Some(inspector) = weak.as_ref().and_then(std::rc::Weak::upgrade)
+                            {
+                                inspector.evaluations_dirty.set(true);
+                                inspector.transport.inbox.notify.notify_one();
+                            }
+                            Ok(args.ctx().undefined())
+                        })
+                        .map_err(|error| ("unknownError", error.to_string()))?;
+                    promise
+                        .observe(settled.clone(), settled)
+                        .map_err(|error| ("unknownError", error.to_string()))?;
+                    self.evaluations.push(PendingEvaluation {
+                        id,
+                        input: text.to_owned(),
+                        promise: Persistent::save(promise.as_value()),
+                        wrapped: packet["mapped"]["awaitResultWrapped"] == true,
+                    });
+                    return Ok(None);
+                }
+                let mut result =
+                    self.evaluation_result(ctx, &id, text, value, thrown, frame.is_some());
+                self.flush_resources(inspector, ctx);
+                result["timestamp"] = json!(timestamp());
+                if asynchronous {
                     self.send(actor, result);
                     return Ok(None);
                 }
@@ -911,6 +1006,62 @@ impl Session {
             _ => return Err(unsupported()),
         }
         Ok(Some(response))
+    }
+
+    fn evaluation_result(
+        &mut self,
+        ctx: Ctx<'_>,
+        id: &str,
+        input: &str,
+        value: api::Value,
+        thrown: bool,
+        paused: bool,
+    ) -> Json {
+        match self.handles.describe(ctx, value, paused) {
+            Ok(value) => {
+                let grip = rdp_values::grip(value);
+                json!({
+                    "type": "evaluationResult",
+                    "timestamp": timestamp(),
+                    "resultID": id,
+                    "input": input,
+                    "result": if thrown { Json::Null } else { grip.clone() },
+                    "exception": if thrown { grip } else { Json::Null },
+                    "hasException": thrown,
+                    "exceptionMessage": null,
+                    "helperResult": null,
+                })
+            }
+            Err(message) => json!({
+                "type": "evaluationResult", "resultID": id, "timestamp": timestamp(),
+                "error": "resourceLimit", "message": message,
+            }),
+        }
+    }
+
+    pub fn flush_evaluations(&mut self, ctx: Ctx<'_>) {
+        for evaluation in std::mem::take(&mut self.evaluations) {
+            let result = backend::awaited_result(ctx, &evaluation.promise, evaluation.wrapped);
+            let packet = match result {
+                Ok(None) => {
+                    self.evaluations.push(evaluation);
+                    continue;
+                }
+                Ok(Some((value, thrown))) => self.evaluation_result(
+                    ctx,
+                    &evaluation.id,
+                    &evaluation.input,
+                    value,
+                    thrown,
+                    false,
+                ),
+                Err(message) => json!({
+                    "type": "evaluationResult", "resultID": evaluation.id,
+                    "timestamp": timestamp(), "error": "awaitResultError", "message": message,
+                }),
+            };
+            self.send("console", packet);
+        }
     }
 
     fn memory_request(&mut self, ctx: Ctx<'_>, request: Request<'_>) -> Response {
@@ -927,13 +1078,18 @@ impl Session {
             "detach" => {
                 self.memory_attached = false;
                 self.heap_graph = None;
+                self.heap_snapshot = None;
                 response = json!({"type": "detached"});
             }
             "getState" => {
-                let state = if self.memory_attached { "attached" } else { "detached" };
+                let state = if self.memory_attached {
+                    "attached"
+                } else {
+                    "detached"
+                };
                 response = json!({"state": state});
             }
-            "forceGarbageCollection" => ctx.vm().heap().collect_garbage(),
+            "forceGarbageCollection" | "forceCycleCollection" => ctx.vm().heap().collect_garbage(),
             "measure" => {
                 let statistics = ctx.heap_statistics();
                 response = json!({
@@ -945,7 +1101,8 @@ impl Session {
                 });
             }
             "takeCensus" => {
-                response = backend::heap_json(ctx, false).map_err(|error| ("unknownError", error))?;
+                response =
+                    backend::heap_json(ctx, false).map_err(|error| ("unknownError", error))?;
             }
             "getHeapGraph" => {
                 let graph = super::memory::HeapGraph::capture(ctx)
@@ -954,29 +1111,71 @@ impl Session {
                 self.heap_graph = Some(graph);
             }
             "getRetainingPath" => {
-                let id = packet["nodeId"].as_u64().ok_or_else(|| bad("nodeId must be uint64"))?;
-                let graph = self.heap_graph.as_ref()
+                let id = packet["nodeId"]
+                    .as_u64()
+                    .ok_or_else(|| bad("nodeId must be uint64"))?;
+                let graph = self
+                    .heap_graph
+                    .as_ref()
                     .ok_or_else(|| wrong("Capture getHeapGraph first"))?;
-                let path = graph.retaining_path(id).ok_or_else(|| bad("Unknown snapshot node"))?;
+                let path = graph
+                    .retaining_path(id)
+                    .ok_or_else(|| bad("Unknown snapshot node"))?;
                 response = json!({"path": path});
             }
             "releaseHeapGraph" => self.heap_graph = None,
-            "saveHeapSnapshot" => return Err((
-                "unsupported",
-                "LibGC has no Firefox CoreDump serializer; SpiderMonkey snapshots cannot be produced".into(),
-            )),
-            "startRecordingAllocations" | "stopRecordingAllocations"
-            | "getAllocations" | "getAllocationsSettings" => return Err((
-                "unsupported",
-                "LibGC does not expose allocation stack recording or allocation event hooks".into(),
-            )),
-            "forceCycleCollection" => return Err((
-                "unsupported",
-                "LibGC is a tracing collector and has no separate cycle collector".into(),
-            )),
+            "saveHeapSnapshot" => {
+                if !packet["boundaries"].is_null()
+                    && !packet["boundaries"]
+                        .as_object()
+                        .is_some_and(|value| value.is_empty())
+                {
+                    return Err(("unsupported", "Heap snapshots capture the entire runtime; custom boundaries are unavailable".into()));
+                }
+                let graph = super::memory::HeapGraph::capture(ctx)
+                    .map_err(|error| ("resourceLimit", error))?;
+                let bytes = super::heap_snapshot::serialize(&graph)
+                    .map_err(|error| ("resourceLimit", error))?;
+                let time = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let id = format!("{}{}-{}", time, self.peer.id, self.next_snapshot);
+                self.next_snapshot += 1;
+                response = json!({"snapshotId": id});
+                self.heap_snapshot = Some((id, bytes.into()));
+            }
+            "startRecordingAllocations"
+            | "stopRecordingAllocations"
+            | "getAllocations"
+            | "getAllocationsSettings" => {
+                return Err((
+                    "unsupported",
+                    "LibGC does not expose allocation stack recording or allocation event hooks"
+                        .into(),
+                ));
+            }
             _ => return Err(unsupported()),
         }
         Ok(Some(response))
+    }
+
+    fn heap_snapshot_request(&mut self, request: Request<'_>) -> Response {
+        if request.method != "transferHeapSnapshot" {
+            return Err(request.unsupported());
+        }
+        let id = request.packet["snapshotId"]
+            .as_str()
+            .ok_or_else(|| ("badParameterType", "snapshotId must be a string".into()))?;
+        let (_, bytes) = self
+            .heap_snapshot
+            .as_ref()
+            .filter(|(saved, _)| saved == id)
+            .ok_or_else(|| ("noSuchSnapshot", "Unknown or expired heap snapshot".into()))?;
+        self.peer
+            .send_heap_snapshot(bytes.clone())
+            .map_err(|error| ("resourceLimit", error.to_owned()))?;
+        Ok(None)
     }
 
     fn source_request(
@@ -1501,17 +1700,16 @@ impl Session {
         if self.legacy_thread {
             self.send("thread", json!({"type":"paused","why":why,"frame":frame}));
         }
-        if self.resources.contains("thread-state") {
-            self.resource(
-                "thread-state",
-                vec![
-                    json!({"resourceType":"thread-state","state":"paused","why":why,"frame":frame}),
-                ],
-            );
-        }
+        self.paused_state = Some(json!({
+            "resourceType": "thread-state", "state": "paused", "why": why, "frame": frame,
+        }));
+        self.pause_resource_sent = false;
+        self.flush_resources(inspector, ctx);
     }
 
     pub fn resumed(&mut self) {
+        self.paused_state = None;
+        self.pause_resource_sent = false;
         if self.frames.is_empty() {
             return;
         }

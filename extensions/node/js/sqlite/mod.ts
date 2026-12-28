@@ -1,5 +1,6 @@
 import { primordials } from 'tuki:core/primordials';
 import { nativeBytes } from 'tuki:encoding/bytes';
+import { registerDatabase } from 'tuki:node-sqlite/handles';
 import {
     codedError,
     invalidArgType,
@@ -185,6 +186,7 @@ export class DatabaseSync {
             allowExtension,
             wal,
         );
+        registerDatabase(this, this.#handle);
     }
     get isOpen(): boolean {
         return sqliteIsOpen(this.#handle);
