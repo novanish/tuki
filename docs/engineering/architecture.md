@@ -123,3 +123,9 @@ child processes, and never add a production path that panics on purpose. See
 When adding dependencies, consider their impact on executable size and startup latency.
 
 Keep platform-specific functionality isolated. Preserve compatibility across macOS, Linux, and Windows where practical.
+
+## Inspector
+
+The standalone debugger belongs to core, independently of Node's CDP inspector API.
+See [Inspector](inspector.md) for the engine audit, RDP integration, thread and GC
+contracts, and confirmed memory inspection limits.

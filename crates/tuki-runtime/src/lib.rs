@@ -3,7 +3,8 @@
 pub use tuki_core::module_loader::syntax::eval_has_module_syntax;
 pub use tuki_core::runtime::tuki::{FetchRequestBody, FetchResponseBody, RuntimeBuilder, Tuki};
 pub use tuki_core::{
-    engine, error, http, module_loader, permissions, stdio, terminal_input, types, version, vfs,
+    engine, error, http, inspector, module_loader, permissions, stdio, terminal_input, types,
+    version, vfs,
 };
 
 #[cfg(feature = "node")]

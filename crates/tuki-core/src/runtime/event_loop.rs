@@ -1118,7 +1118,11 @@ impl EventLoop {
             checkpoint(ctx)
         })?;
 
+        let inspector = engine.with(crate::inspector::current);
         loop {
+            if let Some(inspector) = &inspector {
+                engine.with(|ctx| inspector.poll(ctx, None, false));
+            }
             if (preload && main_completed.get()) || self.exit_requested().is_some() {
                 break;
             }
@@ -1166,6 +1170,12 @@ impl EventLoop {
                     _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                         None
                     }
+                    _ = async {
+                        match &inspector {
+                            Some(inspector) => inspector.notified().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => None,
                     _ = engine.adapter().wait() => None,
                     _ = self.async_waits.notify.notified() => None,
                 }

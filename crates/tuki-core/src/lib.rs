@@ -12,6 +12,7 @@ pub mod dns_cache;
 pub mod engine;
 pub mod error;
 pub mod extension;
+pub mod inspector;
 pub mod module_loader;
 pub mod ops;
 pub mod paths;
