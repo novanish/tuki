@@ -49,26 +49,26 @@ export function finished(stream, options, callback?) {
     const signal = options.signal;
     let done = false;
     let detached = false;
-    let release = noop;
     const cleanups = [];
     function cleanup() {
         if (detached) return;
         detached = true;
+        if (signal) removeAbortAlgorithm(signal, aborted);
         for (let i = 0; i < cleanups.length; i++) cleanups[i]();
     }
-    function settle(error?) {
+    function settle(error?, canceled = false) {
         if (done || detached) return;
         done = true;
-        release();
-        if (options.cleanup) cleanup();
+        // Cancellation stops observing the stream even when cleanup was not requested.
+        if (canceled || options.cleanup) cleanup();
+        else if (signal) removeAbortAlgorithm(signal, aborted);
         ReflectApply(callback, stream, [error]);
     }
     function aborted() {
-        settle(abortError(signal));
+        settle(abortError(signal), true);
     }
     if (signal) {
         addAbortAlgorithm(signal, aborted);
-        ArrayPrototypePush(cleanups, () => removeAbortAlgorithm(signal, aborted));
         if (isAborted(signal)) {
             queueNextTick(aborted);
             return cleanup;
