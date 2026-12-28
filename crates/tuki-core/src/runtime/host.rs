@@ -138,6 +138,7 @@ pub(crate) struct Services {
 }
 
 pub(crate) struct HostState {
+    pub(crate) inspector: std::cell::RefCell<Option<Weak<crate::inspector::Inspector>>>,
     pub(crate) roots: Rc<crate::values::persistent::RootRegistry>,
     pub jobs: GcRefCell<VecDeque<Job>>,
     pub async_context: Cell<AsyncContext>,
@@ -209,6 +210,7 @@ impl HostState {
     /// Allocate the host state and install it and the host hooks on `vm`.
     pub(crate) fn install(vm: &Vm) {
         let cell = HOST_STATE.allocate(vm, |_| HostState {
+            inspector: std::cell::RefCell::new(None),
             roots: Rc::default(),
             jobs: GcRefCell::default(),
             async_context: Cell::new(None),

@@ -73,6 +73,7 @@ pub struct Tuki {
     fetch_cleanup: Option<Result<Persistent>>,
     engine: Engine,
     interrupt: InterruptHandle,
+    inspector: Option<Rc<crate::inspector::Inspector>>,
 }
 
 impl Tuki {
@@ -148,6 +149,7 @@ impl Tuki {
             fetch_cleanup: None,
             engine,
             interrupt,
+            inspector: None,
         };
 
         runtime.engine.with(|ctx| -> Result<()> {
@@ -218,6 +220,36 @@ impl Tuki {
 
     fn source_identity(&self, path: &str) -> std::io::Result<String> {
         source::canonical_source_identity(self.resolution.vfs().map(|vfs| &**vfs), path)
+    }
+
+    /// Start a standalone inspector after bootstrap and before executing user code.
+    pub fn start_inspector(
+        &mut self,
+        options: crate::inspector::InspectorOptions,
+    ) -> Result<std::net::SocketAddr> {
+        if self.inspector.is_some() {
+            return Err(TukiError::Engine("Inspector is already listening".into()));
+        }
+        let inspector = self
+            .engine
+            .with(|ctx| crate::inspector::Inspector::start(ctx, options))?;
+        let address = inspector.address();
+        HostState::get(self.engine.vm())
+            .map_err(|error| TukiError::Engine(error.to_string()))?
+            .inspector
+            .replace(Some(Rc::downgrade(&inspector)));
+        self.inspector = Some(inspector);
+        Ok(address)
+    }
+
+    /// Close all debugger sessions and release their retained values and sockets.
+    pub fn stop_inspector(&mut self) {
+        if self.inspector.take().is_some() {
+            self.engine.vm().disable_debugging();
+            if let Ok(host) = HostState::get(self.engine.vm()) {
+                host.inspector.replace(None);
+            }
+        }
     }
 
     /// The embedded filesystem this runtime was built with.
@@ -549,6 +581,7 @@ impl Tuki {
 
 impl Drop for Tuki {
     fn drop(&mut self) {
+        self.stop_inspector();
         self.interrupt.prompts.cancel();
         *self
             .interrupt

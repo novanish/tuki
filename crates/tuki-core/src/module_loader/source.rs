@@ -580,6 +580,7 @@ pub(crate) fn declare_javascript(
     SourceMaps::register_linked_map(ctx, identity, javascript)?;
 
     let code = SourceCode::create(utf16(identity), utf16(javascript));
+    crate::inspector::register_source(ctx, &code);
     let module = SourceTextModule::parse(ctx.vm(), code, ctx.realm()?, identity)
         .map_err(|errors| super::evaluation::parse_error(identity, &errors))?;
 

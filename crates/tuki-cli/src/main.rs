@@ -7,6 +7,7 @@ use std::{
 mod compile;
 mod config;
 mod diagnostics;
+mod inspector;
 mod panic;
 mod permissions;
 mod release;
@@ -41,6 +42,9 @@ struct Cli {
 
     #[command(flatten)]
     runtime: RuntimeFlags,
+
+    #[command(flatten)]
+    inspector: inspector::InspectorFlags,
 
     #[command(flatten)]
     permission_flags: permissions::PermissionFlags,
@@ -332,7 +336,7 @@ fn env_files<'a>(cli: &'a Cli, matches: &clap::ArgMatches) -> Vec<(usize, &'a St
 }
 
 fn runtime_args(cli: &Cli, matches: &clap::ArgMatches) -> Vec<String> {
-    let mut flags = Vec::new();
+    let mut flags = cli.inspector.switches();
     for (name, limit) in [
         ("stack_trace_limit", cli.stack_trace_limit),
         (
@@ -474,6 +478,26 @@ async fn run(
             return 1;
         }
     };
+
+    if let Some(options) = cli.inspector.options(cli.file.as_deref()) {
+        match tuki.start_inspector(options) {
+            Ok(address) => {
+                eprintln!("Debugger listening on rdp://{address}");
+                eprintln!(
+                    "Firefox: open about:devtools-toolbox?type=tab&id=1&host={}&port={}",
+                    address.ip(),
+                    address.port()
+                );
+                eprintln!(
+                    "Or open about:debugging#/setup, add {address}, then Connect and Inspect."
+                );
+            }
+            Err(error) => {
+                diagnostics::error(error);
+                return 1;
+            }
+        }
+    }
 
     // `process_config` has read the arguments, so the title may now overwrite them.
     if let Some(title) = &cli.title {

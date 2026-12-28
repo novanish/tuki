@@ -1,6 +1,5 @@
-// node:inspector for a runtime without an inspector backend. Nothing can listen or attach, so
-// url() is undefined, opening or connecting throws ERR_INSPECTOR_NOT_AVAILABLE, and the
-// functions that notify an attached frontend have no one to notify.
+// Node's inspector sessions use CDP. Tuki's standalone RDP inspector does not
+// implement CDP, so these Node APIs cannot open or attach a session.
 import { primordials } from 'tuki:core/primordials';
 import { EventEmitter } from 'node:events';
 import { codedError, validateFunction, validateObject, validateString } from 'tuki:node/errors';

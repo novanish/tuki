@@ -28,7 +28,7 @@ oxc_sourcemap = "11.0.0"
 rustc-hash = "2.1.4"
 tuki-transpiler = { path = "../tuki-transpiler", optional = true }
 thiserror = "2.0.21"
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 tuki-macros = { path = "../tuki-macros" }
 tuki-permissions = { path = "../tuki-permissions" }
 

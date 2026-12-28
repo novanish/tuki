@@ -738,8 +738,9 @@ throw `ERR_NOT_IMPLEMENTED`.
 
 ### `node:inspector`
 
-Tuki has no inspector backend, so no debugger can listen or attach. `node:inspector` and
-`node:inspector/promises` behave like Node with no active inspector: `url()` returns
+Tuki's [standalone debugger](/docs/debugging) uses Firefox RDP. Node's inspector APIs
+use CDP, which Tuki does not implement. `node:inspector` and
+`node:inspector/promises` therefore behave like Node with no active CDP inspector: `url()` returns
 `undefined`, `close()` does nothing and `waitForDebugger()` throws
 `ERR_INSPECTOR_NOT_ACTIVE`. `open()` and `Session#connect()` throw
 `ERR_INSPECTOR_NOT_AVAILABLE`, and posting to an unconnected session throws

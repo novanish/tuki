@@ -1,0 +1,130 @@
+---
+title: Debugging
+description: Debug JavaScript and TypeScript through Firefox's Remote Debugging Protocol.
+---
+
+Start the application paused before user code:
+
+```bash
+tuki --inspect-brk main.ts
+```
+
+Tuki prints an `rdp://` listening address and a Firefox toolbox URL. The default
+listener is `127.0.0.1:9229`. Port `0` selects an available port.
+
+## Connecting Firefox
+
+In Firefox's `about:config`, enable `devtools.debugger.remote-enabled` and
+`devtools.chrome.enabled`. Set `devtools.webconsole.input.eagerEvaluation` to
+`false`: Tuki does not support side-effect-free eager evaluation.
+
+Open the toolbox URL printed by Tuki in Firefox. For the default address:
+
+```text
+about:devtools-toolbox?type=tab&id=1&host=127.0.0.1&port=9229
+```
+
+Alternatively, open `about:debugging#/setup`, add `127.0.0.1:9229` under Network
+Location, and connect to it. Select the runtime's tab and click Inspect.
+
+Firefox's remote-runtime version check assumes the target uses Gecko. It can show a
+version warning for Tuki. Tuki reports its own version rather than impersonating a
+Firefox build.
+
+Select Debugger to inspect the paused program. Use Console to evaluate expressions.
+The console's selected stack frame determines which local variables an expression
+can access. Watch expressions use the same paused-frame evaluation.
+
+## Listener options
+
+| Option                     | Behavior                                         |
+| -------------------------- | ------------------------------------------------ |
+| `--inspect`                | Start an RDP listener and run immediately.       |
+| `--inspect-brk`            | Start an RDP listener and wait before user code. |
+| `--inspect=127.0.0.1:9229` | Select the listener address and port.            |
+| `--inspect-brk=0`          | Pause and select an available loopback port.     |
+| `--inspect=[::1]:9229`     | Listen on IPv6 loopback.                         |
+| `--inspect-protocol=rdp`   | Select RDP explicitly. RDP is the default.       |
+
+The address can be a port, hostname, IPv4 address, or bracketed IPv6 address. Explicit
+ports must be `0` or between `1024` and `65535`. An invalid address, occupied port,
+or unsupported protocol fails before the entrypoint runs.
+
+CDP is unavailable. Chrome DevTools, Node's CDP inspector sessions, and CDP clients
+cannot connect to this listener.
+
+With [permissions](/docs/permissions) enabled, opening the listener and handling its
+commands require the inspector capability. Add `--allow-inspector` to grant it.
+Debugger evaluation still uses the application's capability policy. A debugger can
+read and change application state, so expose the listener only to trusted clients.
+
+## Sources and execution
+
+The RDP target supports source retrieval, line and conditional breakpoints, pause,
+resume, step into, step over, step out, and exception breakpoints. Paused frames
+expose locals, closure bindings, global scopes, objects, and property descriptors.
+Inspecting a getter does not invoke it. Proxy property inspection returns an error
+because its traps can execute application code. Proxy target and handler inspection
+reads native slots. Map and Set entries, symbol properties, and promise state are
+available without running application methods.
+
+Tuki publishes newly loaded modules and evaluated scripts while the application
+runs. TypeScript maps are included with the generated JavaScript. JavaScript files
+can use linked source maps under the runtime's [source-map settings](/docs/modules).
+Reading external maps requires a read grant, including when a map was cached.
+
+Promises, timers, and async functions use the same debugger. Pausing suspends
+JavaScript and callback delivery while the socket continues accepting commands.
+Closing the controlling debugger resumes the application and removes its breakpoints.
+A new connection can attach while the application remains alive.
+
+The console forwards formatted stdout and stderr output. The inspector retains up
+to 1,000 messages. Console-evaluated object handles remain valid until released or
+disconnected. Objects obtained from a paused frame expire when execution resumes.
+Each connection can retain up to 4,096 object handles and 256 property iterators.
+
+The inspector accepts up to eight connections with one execution controller. Its
+source cache is limited to 1,024 sources and 32 MiB of UTF-16 source text. Exceeding a limit
+returns an error. Runtime implementation modules are excluded from user debugging.
+
+Private class fields are available through frame expressions where JavaScript allows
+access, but the object tree cannot enumerate them. LibJS's public embedding API
+does not expose a private-element enumerator. Promise creation and settlement times
+are also unavailable. Partial-source blackboxing, logpoints and watchpoints return
+explicit unsupported-operation errors.
+
+### Example application
+
+The repository includes `examples/debugging/main.ts` and its dynamically imported
+`late.ts` module. Run it from the repository root:
+
+```bash
+tuki --inspect-brk examples/debugging/main.ts
+```
+
+Set a conditional breakpoint inside `processJob` with the condition `job.id === 2`.
+Watch `completed`, `multiplier`, and `details.history`. Step through the timer await,
+expand `details`, and enable pause on caught exceptions to stop at the final throw.
+
+## Memory inspection
+
+The memory actor exposes actual LibGC heap usage, allocator counts, and garbage
+collection. `measure` reports allocated GC cell bytes, reserved heap bytes, external
+storage, and ArrayBuffer backing storage. `takeCensus` includes allocator and class
+counts. These measurements describe LibGC, not V8 or SpiderMonkey heap categories.
+
+Protocol clients can request `memory.getHeapGraph` to capture LibGC's reachable
+object graph, then `memory.getRetainingPath` with a returned `nodeId`. The graph uses
+snapshot-local IDs and contains real edges and root descriptions. Capture replaces
+the previous graph. `releaseHeapGraph` releases it. These methods do not add a
+runtime-specific Firefox panel.
+
+Firefox's Memory panel cannot consume this LibGC graph as a heap snapshot. Its
+`saveHeapSnapshot` request returns an explicit error. LibGC's graph has no per-node
+sizes, allocation stacks, or Firefox CoreDump serializer and bulk-transfer support.
+Supporting that panel requires native per-cell size and allocation metadata plus
+serialization compatible with Firefox's heap snapshot reader.
+
+Allocation recording and a separate cycle-collection operation are unavailable.
+LibGC has no allocation-stack event API and uses a tracing collector. Tuki does not
+return fabricated allocation records, heap sizes, or empty snapshot files.

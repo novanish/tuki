@@ -65,6 +65,9 @@ pub fn stdio_write<'js>(
     blocking: bool,
 ) -> Result<Value<'js>> {
     check_host_descriptor(ctx, fd)?;
+    if let Some(stream) = StdioStream::from_fd(fd) {
+        tuki_core::inspector::console_bytes(ctx, &bytes.0, matches!(stream, StdioStream::Stderr));
+    }
     if let Some(stream) = StdioStream::from_fd(fd)
         && let Some(redirect) = stdio::redirected(ctx)
     {

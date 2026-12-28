@@ -10,6 +10,8 @@ use tuki_core::{extension, op};
 /// are ignored, so `tuki script.js | head -1` does not abort the runtime.
 #[op]
 fn print(ctx: Ctx<'_>, value: String, error: bool) {
+    tuki_core::inspector::console_output(ctx, &value, error);
+
     if let Some(redirect) = stdio::redirected(ctx) {
         let stream = if error {
             StdioStream::Stderr
