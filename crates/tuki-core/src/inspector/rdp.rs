@@ -69,6 +69,8 @@ pub(super) struct Session {
     blackboxed: HashSet<String>,
     pause_points: HashMap<String, HashMap<(u32, u32), u8>>,
     condition_error: Option<Json>,
+    paused_state: Option<Json>,
+    pause_resource_sent: bool,
 }
 
 impl Session {
@@ -98,6 +100,8 @@ impl Session {
             blackboxed: HashSet::new(),
             pause_points: HashMap::new(),
             condition_error: None,
+            paused_state: None,
+            pause_resource_sent: false,
         }
     }
 
@@ -234,6 +238,14 @@ impl Session {
             self.sent_console = console
                 .last()
                 .map_or(self.sent_console, |(sequence, _)| *sequence);
+        }
+        if self.target_watched
+            && self.resources.contains("thread-state")
+            && !self.pause_resource_sent
+            && let Some(state) = &self.paused_state
+        {
+            self.resource("thread-state", vec![state.clone()]);
+            self.pause_resource_sent = true;
         }
     }
 
@@ -469,6 +481,7 @@ impl Session {
                 self.heap_graph = None;
                 self.sent_sources = 0;
                 self.sent_console = 0;
+                self.pause_resource_sent = false;
             }
             "watchResources" | "unwatchResources" => {
                 let kinds = packet["resourceTypes"]
@@ -496,6 +509,9 @@ impl Session {
                         if kind == "thread-state" && !self.legacy_thread {
                             self.detach_owner(inspector, ctx);
                         }
+                        if kind == "thread-state" {
+                            self.pause_resource_sent = false;
+                        }
                         if kind == "source" {
                             self.sent_sources = 0;
                         }
@@ -518,19 +534,15 @@ impl Session {
         let mut response = json!({});
         match request.method {
             "isJavascriptEnabled" => response = json!({"javascriptEnabled":true}),
-            "updateConfiguration"
-                if packet["configuration"]
-                    .as_object()
-                    .is_some_and(|configuration| configuration.is_empty()) =>
-            {
+            "updateConfiguration" => {
+                if !packet["configuration"].is_object() {
+                    return Err(("badParameterType", "configuration must be an object".into()));
+                }
+                // Firefox sends browser preferences at startup even when supportedOptions is
+                // empty. Its actor filters unsupported keys and returns only applied settings.
                 response = json!({"configuration":{}});
             }
-            _ => {
-                return Err((
-                    "unsupported",
-                    "Browser target configuration is unavailable".into(),
-                ));
-            }
+            _ => return Err(request.unsupported()),
         }
         Ok(Some(response))
     }
@@ -560,7 +572,9 @@ impl Session {
                     ]
                     .contains(&key.as_str())
                     {
-                        return Err(("unsupported", format!("Thread option {key} is unavailable")));
+                        // Firefox also sends stack-history and browser UI preferences. Follow
+                        // its configuration actor by filtering options this runtime cannot apply.
+                        continue;
                     }
                     if !value.is_boolean() && !value.is_null() {
                         return Err(bad("Thread options must be boolean or null"));
@@ -642,6 +656,14 @@ impl Session {
             "attach" => {
                 self.claim(inspector).map_err(|e| wrong(&e))?;
                 self.legacy_thread = true;
+                if let Some(state) = &self.paused_state {
+                    self.send(
+                        "thread",
+                        json!({
+                            "type": "paused", "why": state["why"], "frame": state["frame"],
+                        }),
+                    );
+                }
             }
             "detach" => {
                 self.detach_owner(inspector, ctx);
@@ -1501,17 +1523,16 @@ impl Session {
         if self.legacy_thread {
             self.send("thread", json!({"type":"paused","why":why,"frame":frame}));
         }
-        if self.resources.contains("thread-state") {
-            self.resource(
-                "thread-state",
-                vec![
-                    json!({"resourceType":"thread-state","state":"paused","why":why,"frame":frame}),
-                ],
-            );
-        }
+        self.paused_state = Some(json!({
+            "resourceType": "thread-state", "state": "paused", "why": why, "frame": frame,
+        }));
+        self.pause_resource_sent = false;
+        self.flush_resources(inspector, ctx);
     }
 
     pub fn resumed(&mut self) {
+        self.paused_state = None;
+        self.pause_resource_sent = false;
         if self.frames.is_empty() {
             return;
         }

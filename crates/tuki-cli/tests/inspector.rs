@@ -724,6 +724,47 @@ fn watcher_discovery_thread_resources_and_console_forwarding() {
     assert_eq!(root["deviceActor"], "device");
     client.ok("device", "getDescription", json!({}));
     client.ok("tab", "getWatcher", json!({}));
+    let configuration = client.ok("watcher", "getTargetConfigurationActor", json!({}));
+    let configuration = &configuration["configuration"];
+    assert_eq!(configuration["traits"]["supportedOptions"], json!({}));
+    let configuration_actor = configuration["actor"].as_str().unwrap();
+    // Firefox sends these preferences during toolbox startup regardless of supportedOptions.
+    let applied = client.ok(
+        configuration_actor,
+        "updateConfiguration",
+        json!({
+            "configuration": {
+                "cacheDisabled": false,
+                "customFormatters": false,
+                "serviceWorkersTestingEnabled": false,
+                "useSimpleHighlightersForReducedMotion": false,
+                "isTracerFeatureEnabled": false,
+                "networkBodyLimit": 1048576,
+            },
+        }),
+    );
+    assert_eq!(applied["configuration"], json!({}));
+    assert_eq!(
+        client.ok(configuration_actor, "isJavascriptEnabled", json!({}))["javascriptEnabled"],
+        true
+    );
+    let thread = client.ok("watcher", "getThreadConfigurationActor", json!({}));
+    client.ok(
+        thread["configuration"]["actor"].as_str().unwrap(),
+        "updateConfiguration",
+        json!({
+            "configuration": {
+                "shouldPauseOnDebuggerStatement": true,
+                "pauseOnExceptions": false,
+                "ignoreCaughtExceptions": true,
+                "shouldIncludeSavedFrames": true,
+                "shouldIncludeAsyncLiveFrames": false,
+                "skipBreakpoints": false,
+                "logEventBreakpoints": false,
+                "pauseOverlay": true,
+            },
+        }),
+    );
     client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
     let target = client.event("target-available-form");
     assert_eq!(target["target"]["threadActor"], "thread");
@@ -757,6 +798,109 @@ fn watcher_discovery_thread_resources_and_console_forwarding() {
     );
     client.ok("thread", "resume", json!({}));
     runtime.finish();
+}
+
+#[test]
+fn target_configuration_filters_unavailable_options_and_rejects_malformed_requests() {
+    let mut runtime = Runtime::start("console.log('configured');\n", "mjs");
+    let mut client = runtime.connect();
+    client.attach();
+    let actor = "targetConfiguration";
+
+    for configuration in [
+        json!({}),
+        json!({"cacheDisabled":true,"futureOption":{"enabled":true}}),
+    ] {
+        let response = client.ok(
+            actor,
+            "updateConfiguration",
+            json!({"configuration":configuration}),
+        );
+        assert_eq!(response["configuration"], json!({}));
+    }
+    for configuration in [
+        Value::Null,
+        json!([]),
+        json!(false),
+        json!(1),
+        json!("invalid"),
+    ] {
+        let response = client.request(
+            actor,
+            "updateConfiguration",
+            json!({"configuration":configuration}),
+        );
+        assert_eq!(response["error"], "badParameterType");
+    }
+    assert_eq!(
+        client.request(actor, "updateConfiguration", json!({}))["error"],
+        "badParameterType"
+    );
+    assert_eq!(
+        client.request(actor, "unknownMethod", json!({}))["error"],
+        "unrecognizedPacketType"
+    );
+    let configuration = client.ok("watcher", "getTargetConfigurationActor", json!({}));
+    assert_eq!(configuration["configuration"]["configuration"], json!({}));
+    client.ok("thread", "resume", json!({}));
+    assert!(runtime.finish().contains("configured"));
+}
+
+#[test]
+fn thread_configuration_keeps_execution_options_and_rejects_invalid_values() {
+    let mut runtime = Runtime::start(
+        "const ready = true;\ndebugger;\nconsole.log('configured');\n",
+        "mjs",
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok(
+        "threadConfiguration",
+        "updateConfiguration",
+        json!({"configuration": {
+            "shouldPauseOnDebuggerStatement": false,
+            "shouldIncludeSavedFrames": true,
+            "shouldIncludeAsyncLiveFrames": true,
+            "pauseOverlay": true,
+            "futureOption": {"enabled": true},
+        }}),
+    );
+    assert_eq!(
+        client.request(
+            "threadConfiguration",
+            "updateConfiguration",
+            json!({
+                "configuration":{"shouldPauseOnDebuggerStatement":"invalid"}
+            })
+        )["error"],
+        "badParameterType"
+    );
+    client.ok("thread", "resume", json!({}));
+    assert!(runtime.finish().contains("configured"));
+}
+
+#[test]
+fn watchers_replay_an_existing_pause_after_thread_attachment() {
+    let mut runtime = Runtime::start("console.log('replayed');\n", "mjs");
+    let mut client = runtime.connect();
+    let paused = client.attach();
+    client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
+    client.event("target-available-form");
+    client.ok(
+        "watcher",
+        "watchResources",
+        json!({"resourceTypes":["thread-state"]}),
+    );
+    let resource = client.event("resources-available-array");
+    assert_eq!(resource["array"][0][0], "thread-state");
+    let state = &resource["array"][0][1][0];
+    assert_eq!(state["state"], "paused");
+    assert_eq!(state["frame"], paused["frame"]);
+    assert_eq!(state["why"], paused["why"]);
+    client.ok("thread", "resume", json!({}));
+    let resource = client.event("resources-available-array");
+    assert_eq!(resource["array"][0][1][0]["state"], "resumed");
+    assert!(runtime.finish().contains("replayed"));
 }
 
 #[test]

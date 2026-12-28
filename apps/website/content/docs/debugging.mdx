@@ -78,6 +78,10 @@ JavaScript and callback delivery while the socket continues accepting commands.
 Closing the controlling debugger resumes the application and removes its breakpoints.
 A new connection can attach while the application remains alive.
 
+Call stacks show the currently executing frames. Saved asynchronous call history,
+browser pause overlays, and event-breakpoint logging are unavailable. Firefox's
+startup preferences for those features do not enable them.
+
 The console forwards formatted stdout and stderr output. The inspector retains up
 to 1,000 messages. Console-evaluated object handles remain valid until released or
 disconnected. Objects obtained from a paused frame expire when execution resumes.

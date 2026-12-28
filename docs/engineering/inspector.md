@@ -34,6 +34,13 @@ were checked against the upstream Firefox sources. Protocol tests cover discover
 watchers, source and thread resources, and legacy thread attachment. They do not
 establish manual Firefox frontend verification.
 
+Firefox sends target and thread preference batches during toolbox startup, including
+options for browser-only features. Configuration actors filter unavailable keys as
+Mozilla's actors do. Thread configuration applies exception, debugger-statement and
+breakpoint controls. It does not enable saved async stacks or browser overlays.
+An existing pause is retained until event subscriptions can deliver it, including
+when configuration establishes the controller before the watcher subscribes.
+
 The engine overlay adds host polling at existing debugger dispatch boundaries and
 source registration callbacks carrying the owning VM. A standalone VM is not
 necessarily LibJS's thread-default VM. Neither hook runs without debugging enabled.
