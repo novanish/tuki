@@ -20,18 +20,40 @@ use tokio::{
 const MAX_PACKET: usize = 1024 * 1024;
 const MAX_QUEUED: usize = 256;
 
+enum Outgoing {
+    Packet(Value),
+    HeapSnapshot(Arc<[u8]>),
+}
+
 pub(super) struct Peer {
     pub id: u64,
-    outgoing: mpsc::Sender<Value>,
+    outgoing: mpsc::Sender<Outgoing>,
+    bulk_pending: AtomicBool,
     pub closed: AtomicBool,
     stop: Notify,
 }
 
 impl Peer {
     pub fn send(&self, packet: Value) {
-        if self.outgoing.try_send(packet).is_err() {
+        if self.outgoing.try_send(Outgoing::Packet(packet)).is_err() {
             self.close();
         }
+    }
+
+    pub fn send_heap_snapshot(&self, bytes: Arc<[u8]>) -> Result<(), &'static str> {
+        if self.bulk_pending.swap(true, Ordering::AcqRel) {
+            return Err("A heap snapshot transfer is already pending");
+        }
+        if self
+            .outgoing
+            .try_send(Outgoing::HeapSnapshot(bytes))
+            .is_err()
+        {
+            self.bulk_pending.store(false, Ordering::Release);
+            self.close();
+            return Err("Inspector output queue is full");
+        }
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -134,6 +156,7 @@ impl Transport {
                             let peer = Arc::new(Peer {
                                 id: next_id,
                                 outgoing,
+                                bulk_pending: AtomicBool::new(false),
                                 closed: AtomicBool::new(false),
                                 stop: Notify::new(),
                             });
@@ -206,16 +229,34 @@ async fn write_packet(
     writer.write_all(&body).await
 }
 
+async fn write_outgoing(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    packet: &Outgoing,
+    peer: &Peer,
+) -> io::Result<()> {
+    match packet {
+        Outgoing::Packet(packet) => write_packet(writer, packet).await,
+        Outgoing::HeapSnapshot(bytes) => {
+            let header = format!("bulk heapSnapshotFile heap-snapshot {}:", bytes.len());
+            writer.write_all(header.as_bytes()).await?;
+            let result = writer.write_all(bytes).await;
+            peer.bulk_pending.store(false, Ordering::Release);
+            result
+        }
+    }
+}
+
 async fn connection(
     stream: TcpStream,
     peer: Arc<Peer>,
-    mut outgoing: mpsc::Receiver<Value>,
+    mut outgoing: mpsc::Receiver<Outgoing>,
     inbox: Arc<Inbox>,
     _permit: OwnedSemaphorePermit,
 ) {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
-    let hello = json!({"from":"root", "applicationType":"browser", "traits":{"sources":true}});
+    let hello =
+        json!({"from":"root", "applicationType":"browser", "traits":{"sources":true,"bulk":true}});
     if write_packet(&mut writer, &hello).await.is_ok() {
         let read = async {
             while let Ok(packet) = read_packet(&mut reader).await {
@@ -224,9 +265,13 @@ async fn connection(
                 }
             }
         };
+        let writing = AtomicBool::new(false);
         let write = async {
             while let Some(packet) = outgoing.recv().await {
-                if write_packet(&mut writer, &packet).await.is_err() {
+                writing.store(true, Ordering::Relaxed);
+                let result = write_outgoing(&mut writer, &packet, &peer).await;
+                writing.store(false, Ordering::Relaxed);
+                if result.is_err() {
                     break;
                 }
             }
@@ -236,9 +281,12 @@ async fn connection(
             _ = read => {},
             _ = write => {},
         }
-        // Preserve final resume and evaluation replies when the runtime shuts down.
-        while let Ok(packet) = outgoing.try_recv() {
-            if write_packet(&mut writer, &packet).await.is_err() {
+        // Preserve queued replies on shutdown, unless cancellation interrupted a frame.
+        // Appending another frame after a partial bulk write would corrupt the stream.
+        while !writing.load(Ordering::Relaxed)
+            && let Ok(packet) = outgoing.try_recv()
+        {
+            if write_outgoing(&mut writer, &packet, &peer).await.is_err() {
                 break;
             }
         }

@@ -2,9 +2,11 @@
 //! are executed on its owner thread, including inside the engine's pause callback.
 
 mod backend;
+mod heap_snapshot;
 mod memory;
 mod rdp;
 mod rdp_values;
+pub mod storage;
 mod transport;
 
 use std::{
@@ -15,7 +17,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use libjs_sys::libjs_rust::api::{DebuggerPauseInfo, ResumeMode, SourceCode};
+use libjs_sys::libjs_rust::api::{DebuggerPauseInfo, PauseReason, ResumeMode, SourceCode};
 use serde_json::json;
 
 use crate::{error::TukiError, values::Ctx};
@@ -64,6 +66,8 @@ pub(crate) struct Inspector {
     console: RefCell<Vec<(u64, serde_json::Value)>>,
     console_dirty: Cell<bool>,
     console_sequence: Cell<u64>,
+    evaluations_dirty: Cell<bool>,
+    storage_dirty: Cell<bool>,
 }
 
 impl Inspector {
@@ -89,6 +93,8 @@ impl Inspector {
             console: RefCell::new(Vec::new()),
             console_dirty: Cell::new(false),
             console_sequence: Cell::new(0),
+            evaluations_dirty: Cell::new(false),
+            storage_dirty: Cell::new(false),
         });
         ctx.vm().enable_debugging();
         let debugger = ctx
@@ -100,7 +106,9 @@ impl Inspector {
             if let Some(inspector) = weak.upgrade()
                 && (inspector.transport.inbox.pending.load(Ordering::Acquire)
                     || inspector.sources_dirty.get()
-                    || inspector.console_dirty.get())
+                    || inspector.console_dirty.get()
+                    || inspector.evaluations_dirty.get()
+                    || inspector.storage_dirty.get())
                 && let Ok(ctx) = Ctx::new(vm)
             {
                 inspector.poll(ctx, None, false);
@@ -208,6 +216,16 @@ impl Inspector {
                 session.flush_resources(self, ctx);
             }
         }
+        if self.evaluations_dirty.replace(false) {
+            for session in sessions.values_mut() {
+                session.flush_evaluations(ctx);
+            }
+        }
+        if self.storage_dirty.replace(false) {
+            for session in sessions.values_mut() {
+                session.flush_storage(self, ctx);
+            }
+        }
         let closed: Vec<_> = sessions
             .iter()
             .filter(|(_, session)| session.peer.closed.load(Ordering::Acquire))
@@ -267,7 +285,12 @@ impl Inspector {
         {
             let debugger = ctx.vm().debugger().unwrap();
             debugger.continue_execution_preserving_step_state();
-            if self.initial_break.get() {
+            // An interrupt can first enter a private timer or promise dispatcher.
+            // LibJS consumes its entry-pause request before this callback, so keep
+            // it pending until executable user code is reached.
+            if self.initial_break.get()
+                || (self.owner.get().is_some() && pause.reason == PauseReason::Entry)
+            {
                 debugger.request_pause_on_next_bytecode_execution();
             }
             return;
@@ -389,5 +412,12 @@ pub fn console_output(ctx: Ctx<'_>, text: &str, error: bool) {
 pub fn console_bytes(ctx: Ctx<'_>, bytes: &[u8], error: bool) {
     if let Some(inspector) = current(ctx) {
         inspector.output(&String::from_utf8_lossy(bytes), error);
+    }
+}
+
+/// Schedule storage refresh when a native database operation may change it.
+pub fn storage_changed(ctx: Ctx<'_>) {
+    if let Some(inspector) = current(ctx) {
+        inspector.storage_dirty.set(true);
     }
 }

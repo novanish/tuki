@@ -654,7 +654,9 @@ fn sqlite_exec(ctx: Ctx<'_>, db: NativeObject<'_, Database>, source: String) -> 
     let source = cstring(&source)?;
     check(ctx, raw, unsafe {
         sql::sqlite3_exec(raw, source.as_ptr(), None, ptr::null_mut(), ptr::null_mut())
-    })
+    })?;
+    tuki_core::inspector::storage_changed(ctx);
+    Ok(())
 }
 #[op]
 fn sqlite_location<'js>(
@@ -851,6 +853,9 @@ fn sqlite_execute<'js>(
     )?;
     let _reset = Reset(raw);
     let db = statement.db.raw()?;
+    if unsafe { sql::sqlite3_stmt_readonly(raw) } == 0 {
+        tuki_core::inspector::storage_changed(ctx);
+    }
     let mut rows = Vec::new();
     loop {
         match unsafe { sql::sqlite3_step(raw) } {
@@ -877,6 +882,13 @@ fn sqlite_execute<'js>(
             Ok(result.as_value())
         }
     }
+}
+fn initialize_storage_inspector(ctx: Ctx<'_>) -> Result<()> {
+    tuki_core::inspector::storage::register_provider(
+        ctx,
+        "tuki:node-sqlite/storage-inspector",
+        "inspectStorage",
+    )
 }
 #[allow(clippy::too_many_arguments)] // Mirrors the private JavaScript call.
 #[op]
@@ -943,6 +955,7 @@ fn sqlite_iterator_close(cursor: NativeObject<'_, Cursor>) -> Result<()> {
 }
 extension! {
     name = "node-sqlite",
+    state = initialize_storage_inspector,
     dependencies = ["node", "encoding"],
     ops = [sqlite_create, sqlite_open, sqlite_close, sqlite_is_open, sqlite_is_transaction,
         sqlite_exec, sqlite_location, sqlite_enable_extension, sqlite_load_extension, sqlite_defensive,
@@ -950,8 +963,10 @@ extension! {
         sqlite_execute, sqlite_iterate, sqlite_next, sqlite_iterator_close],
     modules = {
         tuki {
+            Private "node-sqlite/handles" => ts("sqlite/handles.ts"),
             Private "node-sqlite/storage" => ts("sqlite/storage.ts"),
             Private "node-sqlite/storage-bootstrap" => ts("sqlite/storage_bootstrap.ts"),
+            Private "node-sqlite/storage-inspector" => ts("sqlite/storage_inspector.ts"),
         }
         node { Strict "sqlite" => ts("sqlite/mod.ts"), }
     },

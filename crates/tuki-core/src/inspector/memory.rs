@@ -1,5 +1,5 @@
-//! LibGC's reference graph is useful independently of Firefox's SpiderMonkey-only
-//! heap snapshot reader. IDs in this copy never serve as live VM object handles.
+//! Heap captures use real LibGC cells and edges. Capture-local IDs never become
+//! live VM handles. Firefox snapshots contain no invented allocation stacks.
 
 use crate::values::Ctx;
 use serde_json::{Value, json};
@@ -47,7 +47,15 @@ impl HeapGraph {
                 queue.push_back(*id);
             }
             children.insert(*id, edges.clone());
-            nodes.push(json!({"id":id,"className":node["class_name"],"edges":edges,"root":node.get("root")}));
+            nodes.push(json!({
+                "id": id,
+                "className": node["class_name"],
+                "edges": edges,
+                "root": node.get("root"),
+                "cellSize": node["cell_size"],
+                "externalSize": node["external_size"],
+                "cellKind": node["cell_kind"],
+            }));
         }
         while let Some(parent) = queue.pop_front() {
             for child in &children[&parent] {

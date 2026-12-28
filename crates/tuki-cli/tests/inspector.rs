@@ -156,6 +156,38 @@ impl Client {
         self.stream.write_all(&bytes).unwrap();
     }
 
+    fn heap_snapshot(&mut self, snapshot: &str) -> Vec<u8> {
+        self.send(json!({
+            "to": "heapSnapshotFile", "type": "transferHeapSnapshot", "snapshotId": snapshot,
+        }));
+        loop {
+            let mut header = Vec::new();
+            loop {
+                let mut byte = [0];
+                self.stream.read_exact(&mut byte).unwrap();
+                if byte[0] == b':' {
+                    break;
+                }
+                header.push(byte[0]);
+            }
+            let header = String::from_utf8(header).unwrap();
+            if let Some(bulk) = header.strip_prefix("bulk ") {
+                let parts: Vec<_> = bulk.split(' ').collect();
+                assert_eq!(parts[0], "heapSnapshotFile");
+                let size = parts[2].parse::<usize>().unwrap();
+                assert!(size <= 32 * 1024 * 1024);
+                let mut bytes = vec![0; size];
+                self.stream.read_exact(&mut bytes).unwrap();
+                return bytes;
+            }
+            let mut body = vec![0; header.parse::<usize>().unwrap()];
+            self.stream.read_exact(&mut body).unwrap();
+            let packet: Value = serde_json::from_slice(&body).unwrap();
+            assert!(packet.get("error").is_none(), "{packet}");
+            self.queued.push_back(packet);
+        }
+    }
+
     fn request(&mut self, actor: &str, method: &str, mut fields: Value) -> Value {
         fields["to"] = json!(actor);
         fields["type"] = json!(method);
@@ -168,6 +200,8 @@ impl Client {
                     "resumed",
                     "evaluationResult",
                     "consoleAPICall",
+                    "storesUpdate",
+                    "storesCleared",
                     "resources-available-array",
                     "target-available-form",
                 ]
@@ -505,7 +539,7 @@ fn memory_errors_disconnect_and_reconnect() {
             .is_empty()
     );
     assert_eq!(
-        client.request("memory", "saveHeapSnapshot", json!({}))["error"],
+        client.request("memory", "startRecordingAllocations", json!({}))["error"],
         "unsupported"
     );
     assert_eq!(
@@ -524,6 +558,124 @@ fn memory_errors_disconnect_and_reconnect() {
     client.ok("thread", "resume", json!({}));
     assert!(runtime.finish().contains("reconnected"));
     assert!(TcpStream::connect(runtime.address).is_err());
+}
+
+#[test]
+fn heap_snapshots_transfer_real_sizes_edges_and_expire_with_the_session() {
+    let runtime = Runtime::start(
+        r#"
+        globalThis.retained = { bytes: new Uint8Array(128 * 1024) };
+        debugger;
+        setInterval(() => {}, 1000);
+        "#,
+        "mjs",
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    assert_eq!(
+        client.ok("root", "getRoot", json!({}))["heapSnapshotFileActor"],
+        "heapSnapshotFile"
+    );
+    client.ok("thread", "resume", json!({}));
+    client.event("paused");
+    client.ok("memory", "forceGarbageCollection", json!({}));
+    let snapshot = client.ok("memory", "saveHeapSnapshot", json!({}));
+    let id = snapshot["snapshotId"].as_str().unwrap();
+    assert!(
+        id.chars()
+            .all(|character| character.is_ascii_digit() || character == '-')
+    );
+    let bytes = client.heap_snapshot(id);
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(bytes.as_slice())
+        .read_to_end(&mut decoded)
+        .unwrap();
+
+    fn varint(bytes: &mut &[u8]) -> u64 {
+        let mut value = 0;
+        for shift in (0..70).step_by(7) {
+            let byte = bytes[0];
+            *bytes = &bytes[1..];
+            value |= u64::from(byte & 127) << shift;
+            if byte & 128 == 0 {
+                return value;
+            }
+        }
+        panic!("Invalid protobuf varint");
+    }
+    fn message<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+        let length = varint(bytes) as usize;
+        let (message, rest) = bytes.split_at(length);
+        *bytes = rest;
+        message
+    }
+    let mut stream = decoded.as_slice();
+    let metadata = message(&mut stream);
+    assert!(!metadata.is_empty());
+    let mut ids = std::collections::HashSet::new();
+    let mut edges = Vec::new();
+    let mut total_size = 0;
+    while !stream.is_empty() {
+        let mut node = message(&mut stream);
+        let mut id = None;
+        let mut size = None;
+        let mut has_type = false;
+        while !node.is_empty() {
+            let field = varint(&mut node);
+            match (field >> 3, field & 7) {
+                (1, 0) => id = Some(varint(&mut node)),
+                (4, 0) => size = Some(varint(&mut node)),
+                (2, 2) => {
+                    let name = message(&mut node);
+                    assert_eq!(name.len() % 2, 0);
+                    has_type = true;
+                }
+                (5, 2) => {
+                    let mut edge = message(&mut node);
+                    assert_eq!(varint(&mut edge), 8);
+                    edges.push(varint(&mut edge));
+                }
+                (_, 0) => {
+                    varint(&mut node);
+                }
+                (_, 2) => {
+                    message(&mut node);
+                }
+                _ => panic!("Unexpected protobuf wire type"),
+            }
+        }
+        assert!(has_type);
+        assert!(ids.insert(id.unwrap()));
+        let size = size.unwrap();
+        assert!(id == Some(0) || size > 0);
+        total_size += size;
+    }
+    assert!(ids.contains(&0));
+    assert!(ids.len() > 100);
+    assert!(total_size >= 128 * 1024);
+    assert!(edges.iter().all(|edge| ids.contains(edge)));
+    assert_eq!(client.heap_snapshot(id), bytes);
+    let next = client.ok("memory", "saveHeapSnapshot", json!({}));
+    assert_ne!(next["snapshotId"], id);
+    assert_eq!(
+        client.request(
+            "heapSnapshotFile",
+            "transferHeapSnapshot",
+            json!({"snapshotId":id})
+        )["error"],
+        "noSuchSnapshot"
+    );
+    drop(client);
+    let mut client = runtime.connect();
+    assert_eq!(
+        client.request(
+            "heapSnapshotFile",
+            "transferHeapSnapshot",
+            json!({"snapshotId":next["snapshotId"]})
+        )["error"],
+        "noSuchSnapshot"
+    );
 }
 
 #[test]
@@ -841,13 +993,456 @@ fn watcher_discovery_thread_resources_and_console_forwarding() {
             break;
         }
     }
-    let messages = serde_json::to_string(&messages).unwrap();
-    assert!(
-        messages.contains("first") && messages.contains("second"),
-        "{messages}"
-    );
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["resourceType"], "console-message");
+    assert_eq!(messages[0]["level"], "log");
+    assert_eq!(messages[0]["arguments"], json!(["first\n"]));
+    assert_eq!(messages[1]["arguments"], json!(["second\n"]));
+    assert!(messages[0].get("message").is_none());
     client.ok("thread", "resume", json!({}));
     runtime.finish();
+}
+
+#[test]
+fn console_awaits_firefox_mapped_expressions_without_blocking_the_event_loop() {
+    let runtime = Runtime::start("setInterval(() => {}, 1000);\ndebugger;\n", "mjs");
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("thread", "resume", json!({}));
+    client.event("paused");
+    client.ok(
+        "console",
+        "startListeners",
+        json!({"listeners":["ConsoleAPI"]}),
+    );
+
+    client.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({"text":"console.log('synchronous log')"}),
+    );
+    assert_eq!(client.read()["type"], "consoleAPICall");
+    assert_eq!(client.read()["type"], "evaluationResult");
+
+    let result = client.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({
+            "text": r#"(async () => {
+            await new Promise(resolve => setTimeout(resolve, 25));
+            console.log('awaited log');
+            return { devtoolsWrappedAwaitResultValue: 42 };
+        })()"#,
+            "mapped": { "await": true, "awaitResultWrapped": true },
+        }),
+    );
+    // Promise jobs and application timers remain suspended until the user resumes.
+    client.ok("memory", "measure", json!({}));
+    client.ok("thread", "resume", json!({}));
+    let evaluation = client.event("evaluationResult");
+    assert_eq!(evaluation["resultID"], result["resultID"]);
+    assert_eq!(evaluation["result"].as_f64(), Some(42.0));
+    assert_eq!(evaluation["hasException"], false);
+    let message = client.event("consoleAPICall");
+    assert_eq!(message["message"]["arguments"], json!(["awaited log\n"]));
+
+    client.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({
+            "text": r#"(async () => {
+            await 0;
+            throw 'rejected evaluation';
+        })()"#,
+            "mapped": { "await": true },
+        }),
+    );
+    let rejected = client.event("evaluationResult");
+    assert_eq!(rejected["hasException"], true);
+    assert_eq!(rejected["exception"], "rejected evaluation");
+
+    // An ordinary promise expression remains inspectable rather than being awaited.
+    assert_eq!(
+        client.evaluate("Promise.resolve(7)", None)["class"],
+        "Promise"
+    );
+    client.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({
+            "text": "(async () => ({ devtoolsWrappedAwaitResultValue: Promise.resolve(7) }))()",
+            "mapped": { "await": true, "awaitResultWrapped": true },
+        }),
+    );
+    assert_eq!(
+        client.event("evaluationResult")["result"]["class"],
+        "Promise"
+    );
+}
+
+#[test]
+fn firefox_storage_resources_read_edit_and_report_real_runtime_stores() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("local-storage.sqlite");
+    let option = format!("--localstorage-file={}", path.display());
+    let runtime = Runtime::fixture("setInterval(() => {}, 1000);\n", "mjs", &[], &[&option]);
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("tab", "getWatcher", json!({}));
+    client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
+    client.event("target-available-form");
+    client.ok(
+        "watcher",
+        "watchResources",
+        json!({
+            "resourceTypes": ["local-storage", "session-storage"],
+        }),
+    );
+    let host = "tuki-debugger://runtime/1";
+    for kind in ["localStorage", "sessionStorage"] {
+        let resource = client.event("resources-available-array")["array"][0][1][0].clone();
+        assert_eq!(resource["actor"], kind);
+        assert_eq!(resource["resourceKey"], kind);
+        assert_eq!(resource["hosts"][host], json!([]));
+        assert_eq!(resource["traits"]["supportsAddItem"], true);
+    }
+    client.evaluate(
+        "sessionStorage.setItem('answer', '42'); localStorage.setItem('persisted', 'yes')",
+        None,
+    );
+    let update = client.event("storesUpdate");
+    assert!(update["data"]["added"].is_object(), "{update}");
+    for (actor, key, value) in [
+        ("sessionStorage", "answer", "42"),
+        ("localStorage", "persisted", "yes"),
+    ] {
+        assert_eq!(
+            client.ok(actor, "getFields", json!({}))["value"][0]["editable"],
+            true
+        );
+        let objects = client.ok(actor, "getStoreObjects", json!({ "host": host }));
+        assert_eq!(objects["total"], 1);
+        assert_eq!(objects["data"], json!([{ "name": key, "value": value }]));
+    }
+    client.ok(
+        "sessionStorage",
+        "editItem",
+        json!({ "data": {
+            "host": host, "field": "name", "oldValue": "answer",
+            "items": { "name": "renamed", "value": "43" },
+        }}),
+    );
+    assert_eq!(
+        client.evaluate("sessionStorage.getItem('answer')", None)["type"],
+        "null"
+    );
+    assert_eq!(
+        client.evaluate("sessionStorage.getItem('renamed')", None),
+        "43"
+    );
+    let missing = client.ok(
+        "sessionStorage",
+        "getStoreObjects",
+        json!({
+            "host": host, "names": ["answer"], "options": { "offset": 0, "size": 1 },
+        }),
+    );
+    assert_eq!(missing["data"], json!([]));
+    client.ok(
+        "sessionStorage",
+        "addItem",
+        json!({"host":host,"guid":"added"}),
+    );
+    assert_eq!(
+        client.evaluate("sessionStorage.getItem('added')", None),
+        "value"
+    );
+    client.ok(
+        "sessionStorage",
+        "removeItem",
+        json!({"host":host,"name":"renamed"}),
+    );
+    client.ok("sessionStorage", "removeAll", json!({"host":host}));
+    assert_eq!(
+        client.event("storesCleared")["data"]["clearedHostsOrPaths"],
+        json!([host])
+    );
+    assert_eq!(
+        client.evaluate("sessionStorage.length", None).as_f64(),
+        Some(0.0)
+    );
+    assert_eq!(
+        client.request(
+            "localStorage",
+            "getStoreObjects",
+            json!({"host":"file:///private"})
+        )["error"],
+        "badParameterType"
+    );
+    assert_eq!(
+        client.request(
+            "sessionStorage",
+            "getStoreObjects",
+            json!({"host":host,"names":[false]})
+        )["error"],
+        "badParameterType"
+    );
+    client.ok(
+        "watcher",
+        "unwatchResources",
+        json!({"resourceTypes":["local-storage","session-storage"]}),
+    );
+    assert_eq!(
+        client.request("sessionStorage", "getFields", json!({}))["error"],
+        "noSuchActor"
+    );
+    drop(client);
+    drop(runtime);
+
+    let runtime = Runtime::fixture("setInterval(() => {}, 1000);\n", "mjs", &[], &[&option]);
+    let mut client = runtime.connect();
+    client.attach();
+    assert_eq!(
+        client.evaluate("localStorage.getItem('persisted')", None),
+        "yes"
+    );
+    assert_eq!(
+        client.evaluate("sessionStorage.length", None).as_f64(),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn storage_inspection_uses_private_native_handles_and_respects_missing_configuration() {
+    let runtime = Runtime::start(
+        r#"
+        import { DatabaseSync } from 'node:sqlite';
+        globalThis.DatabaseSync = DatabaseSync;
+        debugger;
+        setInterval(() => {}, 1000);
+        "#,
+        "mjs",
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("thread", "resume", json!({}));
+    client.event("paused");
+    let injected = format!(
+        "--localstorage-file={}/unexpected.sqlite",
+        runtime._directory.path().display()
+    );
+    client.evaluate(
+        &format!("process.execArgv.push({});", json!(injected)),
+        None,
+    );
+    client.evaluate("sessionStorage.setItem('safe', 'value')", None);
+    client.evaluate(r#"
+        for (const key of ['prepare', 'exec']) {
+            DatabaseSync.prototype[key] = () => { throw new Error('mutable database method'); };
+        }
+        Object.getPrototypeOf(sessionStorage).getItem = () => { throw new Error('mutable Storage method'); };
+        Object.prototype.toJSON = () => { throw new Error('mutable toJSON'); };
+        globalThis.sessionStorage = { getItem() { throw new Error('replacement storage'); } };
+    "#, None);
+    client.ok("tab", "getWatcher", json!({}));
+    client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
+    client.event("target-available-form");
+    client.ok(
+        "watcher",
+        "watchResources",
+        json!({"resourceTypes":["local-storage","session-storage"]}),
+    );
+    let resource = client.event("resources-available-array")["array"][0][1][0].clone();
+    assert_eq!(resource["actor"], "sessionStorage");
+    assert_eq!(
+        client.request("localStorage", "getFields", json!({}))["error"],
+        "noSuchActor"
+    );
+    let objects = client.ok(
+        "sessionStorage",
+        "getStoreObjects",
+        json!({"host":"tuki-debugger://runtime/1"}),
+    );
+    assert_eq!(
+        objects["data"],
+        json!([{ "name": "safe", "value": "value" }])
+    );
+}
+
+#[test]
+fn storage_inspection_does_not_grant_sqlite_permissions() {
+    let mut runtime = Runtime::fixture(
+        "globalThis.done = true;\n",
+        "mjs",
+        &[],
+        &[
+            "--permissions",
+            "--allow-inspector",
+            "--deny-read",
+            "--deny-write",
+            "--no-prompt",
+        ],
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("tab", "getWatcher", json!({}));
+    client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
+    client.event("target-available-form");
+    let error = client.request(
+        "watcher",
+        "watchResources",
+        json!({
+            "resourceTypes": ["session-storage"],
+        }),
+    );
+    assert_eq!(error["error"], "storageError");
+    assert!(
+        error["message"].as_str().unwrap().contains("read"),
+        "{error}"
+    );
+    assert_eq!(client.evaluate("1 + 1", None).as_f64(), Some(2.0));
+    drop(client);
+    runtime.finish();
+}
+
+#[test]
+fn invalid_storage_rows_do_not_invoke_user_serialization_methods() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("storage.sqlite");
+    let option = format!("--localstorage-file={}", path.display());
+    let runtime = Runtime::fixture(
+        r#"
+        import { DatabaseSync } from 'node:sqlite';
+        globalThis.DatabaseSync = DatabaseSync;
+        debugger;
+        setInterval(() => {}, 1000);
+    "#,
+        "mjs",
+        &[],
+        &[&option],
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("thread", "resume", json!({}));
+    client.event("paused");
+    client.evaluate(
+        &format!(
+            "globalThis.storagePath = {};",
+            json!(path.to_str().unwrap())
+        ),
+        None,
+    );
+    client.evaluate(
+        r#"
+        const db = new DatabaseSync(globalThis.storagePath);
+        db.exec(`
+            CREATE TABLE tuki_web_storage (
+                key TEXT UNIQUE NOT NULL,
+                value TEXT NOT NULL,
+                size INTEGER NOT NULL
+            );
+            INSERT INTO tuki_web_storage VALUES ('"bad"', '{"bad":true}', 16);
+        `);
+        db.close();
+        globalThis.toJSONCalled = 0;
+        Object.prototype.toJSON = () => {
+            globalThis.toJSONCalled += 1;
+            return 'called';
+        };
+    "#,
+        None,
+    );
+    client.ok("tab", "getWatcher", json!({}));
+    client.ok("watcher", "watchTargets", json!({"targetType":"frame"}));
+    client.event("target-available-form");
+    let error = client.request(
+        "watcher",
+        "watchResources",
+        json!({
+            "resourceTypes": ["local-storage"],
+        }),
+    );
+    assert_eq!(error["error"], "storageError");
+    assert!(
+        error["message"].as_str().unwrap().contains("strings"),
+        "{error}"
+    );
+    assert_eq!(
+        client.evaluate("globalThis.toJSONCalled", None).as_f64(),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn awaited_frame_results_survive_resume_and_pending_evaluations_are_bounded() {
+    let runtime = Runtime::start(
+        r#"
+        function main() {
+            const local = 42;
+            debugger;
+        }
+        main();
+        setInterval(() => { globalThis.ticks = (globalThis.ticks || 0) + 1; }, 5);
+    "#,
+        "mjs",
+    );
+    let mut client = runtime.connect();
+    client.attach();
+    client.ok("thread", "resume", json!({}));
+    let pause = client.event("paused");
+    let frame = pause["frame"]["actor"].as_str().unwrap();
+    client.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({
+            "text": r#"(async () => {
+            await new Promise(resolve => setTimeout(resolve, 5));
+            return { devtoolsWrappedAwaitResultValue: local };
+        })()"#,
+            "frameActor": frame, "mapped": { "await": true, "awaitResultWrapped": true },
+        }),
+    );
+    client.ok("thread", "resume", json!({}));
+    assert_eq!(
+        client.event("evaluationResult")["result"].as_f64(),
+        Some(42.0)
+    );
+    for _ in 0..64 {
+        client.ok(
+            "console",
+            "evaluateJSAsync",
+            json!({
+                "text":"new Promise(() => {})", "mapped": { "await": true },
+            }),
+        );
+    }
+    assert_eq!(
+        client.request(
+            "console",
+            "evaluateJSAsync",
+            json!({
+                "text": "new Promise(() => {})", "mapped": { "await": true },
+            })
+        )["error"],
+        "resourceLimit"
+    );
+    drop(client);
+    let mut client = runtime.connect();
+    client.ok("thread", "attach", json!({}));
+    client.ok("thread", "interrupt", json!({"when":"onNext"}));
+    client.event("paused");
+    assert_eq!(client.evaluate("42", None).as_f64(), Some(42.0));
+    client.ok("memory", "forceCycleCollection", json!({}));
+    assert_eq!(
+        client.request(
+            "console",
+            "evaluateJSAsync",
+            json!({
+                "text": "42", "mapped": { "await": "invalid" },
+            })
+        )["error"],
+        "badParameterType"
+    );
 }
 
 #[test]

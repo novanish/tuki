@@ -86,17 +86,55 @@ Graph IDs never become live VM handles.
 
 Firefox's Memory panel requires the `memory.saveHeapSnapshot` actor method, an
 associated snapshot ID, `heapSnapshotFile.transferHeapSnapshot` bulk transfer, and
-a file its SpiderMonkey CoreDump reader accepts. LibGC's graph does not contain
-per-node sizes or allocation stacks. It has no compatible serializer or allocation
-recording hooks. The RDP actor rejects these requests explicitly. Supporting them
-requires native per-cell size and allocation metadata, allocation-stack recording,
-and a verified CoreDump serializer. Do not synthesize missing sizes or snapshots.
+a file its CoreDump reader accepts. The native adapter enriches LibGC's graph with
+actual allocation sizes from block descriptors and external sizes from cell type
+callbacks on the owning thread, immediately after the stabilized graph walk. It
+does not allocate VM cells between that walk and those reads.
+
+Allocation recording requires native allocation hooks with sizes, timestamps and
+captured LibJS stacks, backed by bounded buffers for each heap. Named retaining
+edges require a LibGC visitor API that supplies field or slot labels. The current
+visitor reports referenced cells without those labels.
+
+The snapshot writer emits gzip-compressed, length-prefixed CoreDump protobufs.
+Allocation stacks and edge property names are absent because LibGC does not expose
+them. A zero-sized logical root joins actual root cells. Capture-local IDs replace
+addresses. Each session owns one bounded compressed capture, and the transport
+permits one pending bulk transfer per connection. No snapshot file is written by
+Tuki. Firefox creates its own local copy through the standard bulk transfer front.
+
+Console resources carry message fields directly, as Firefox's resource transformer
+expects. Mapped console await expressions retain native promises until settlement.
+Native promise reactions mark results ready, and the normal host poll sends them.
+They do not run a nested event loop or deliver application jobs while paused.
+
+Storage is optional. A trusted native initializer registers the private provider
+module with core. It loads only when requested and uses native database handles,
+captured primordials, and existing SQLite permission checks. Storage configuration
+loads lazily from the host-owned process configuration, so public `process.execArgv`
+mutations cannot change the configured path. Session state retains
+bounded snapshots of entries to compute Firefox storage update events. Native
+database writes mark these snapshots dirty without calling the VM from another
+thread. Core has no dependency on Node or SQLite.
 
 ## Validation
 
 `cargo test -p tuki-cli --release --test inspector` runs a framed RDP client against
 real child processes. Core embedding tests check separate runtimes and shutdown
 without Node. The libjs-sys smoke consumer tests the native host hooks and resolved
-breakpoints. Run the regular Rust, conformance, type, formatting, and feature checks
-as described in the testing guide. Use the manual connection procedure in the public
-debugging page when verifying Firefox itself.
+breakpoints, plus per-cell graph metadata. Run the regular Rust, conformance, type,
+formatting, and feature checks as described in the testing guide. Use the manual
+connection procedure in the public debugging page when verifying Firefox itself.
+
+The optional Firefox check uses a separate headless profile and the installed
+Firefox's stock DevTools fronts, resource transformers, bulk download front, and
+native heap reader. On macOS:
+
+```sh
+python3 crates/tuki-cli/tests/support/firefox_inspector.py \
+  --firefox /Applications/Firefox.app/Contents/MacOS/firefox
+```
+
+It verifies console delivery, timer-backed await evaluation, Storage fronts,
+CoreDump parsing, census, and dominator-tree construction. This is an automated
+protocol and reader check, not manual verification of the toolbox UI.

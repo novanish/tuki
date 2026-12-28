@@ -8,7 +8,37 @@ use libjs_sys::libjs_rust::api::{
 };
 use serde_json::Value as Json;
 
-use crate::values::{Ctx, Persistent, Value};
+use crate::values::{Ctx, Persistent, Promise, PromiseStatus, Value};
+
+/// Read the native promise without invoking a replaceable `then` method. Firefox
+/// wraps await results so that a final promise expression is not adopted twice.
+pub(super) fn awaited_result(
+    ctx: Ctx<'_>,
+    promise: &Persistent,
+    wrapped: bool,
+) -> Result<Option<(api::Value, bool)>, String> {
+    let promise: Promise = promise.restore(ctx).map_err(|error| error.to_string())?;
+    if promise.status() == PromiseStatus::Pending {
+        return Ok(None);
+    }
+    let value = promise.result();
+    let thrown = promise.status() == PromiseStatus::Rejected;
+    if thrown || !wrapped || value.is_undefined() {
+        return Ok(Some((value.raw(), thrown)));
+    }
+    if !value.raw().is_object() || value.raw().as_object().is_proxy_object() {
+        return Err("Expected a wrapped top-level await result".into());
+    }
+    let key = api::PropertyKey::from_utf8("devtoolsWrappedAwaitResultValue");
+    let value = value
+        .raw()
+        .as_object()
+        .internal_get_own_property(ctx.vm(), &key)
+        .map_err(|_| "Cannot read the top-level await result")?
+        .and_then(|descriptor| descriptor.value)
+        .ok_or("Expected a data property in the top-level await result")?;
+    Ok(Some((value, false)))
+}
 
 const MAX_HANDLES: usize = 4096;
 
