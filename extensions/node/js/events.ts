@@ -4,6 +4,7 @@ import {
     invalidArgType,
     outOfRange,
     validateFunction,
+    validateInteger,
     validateObject,
     validateString,
 } from 'tuki:node/errors';
@@ -626,7 +627,14 @@ export function once(
 export function on(
     emitter: any,
     name: string | symbol,
-    options: { signal?: AbortSignal; close?: (string | symbol)[] } = {},
+    options: {
+        signal?: AbortSignal;
+        close?: (string | symbol)[];
+        highWaterMark?: number;
+        lowWaterMark?: number;
+        highWatermark?: number;
+        lowWatermark?: number;
+    } = {},
 ) {
     validateObject(options, 'options');
     const values: unknown[][] = [];
@@ -635,7 +643,13 @@ export function on(
     if (signal !== undefined && !isAbortSignal(signal)) {
         throw invalidArgType('options.signal', 'an instance of AbortSignal', signal);
     }
+    if (signal !== undefined && signalState(signal).aborted) throw abortError(signal);
+    const high = options.highWaterMark ?? options.highWatermark ?? 9007199254740991;
+    validateInteger(high, 'options.highWaterMark', 1);
+    const low = options.lowWaterMark ?? options.lowWatermark ?? 1;
+    validateInteger(low, 'options.lowWaterMark', 1);
     const close = options.close ?? [];
+    let paused = false;
     let ended = false;
     let failed = false;
     let failure: unknown;
@@ -643,12 +657,20 @@ export function on(
     const addListener = (event, listener) => addAgnosticListener(emitter, event, listener);
     const removeListener = (event, listener) => removeAgnosticListener(emitter, event, listener);
     function listener(...args: unknown[]) {
-        if (waiting.length) ArrayPrototypeShift(waiting).resolve({ value: args, done: false });
-        else ArrayPrototypePush(values, args);
+        if (waiting.length) {
+            ArrayPrototypeShift(waiting).resolve({ value: args, done: false });
+            return;
+        }
+        if (!paused && values.length + 1 > high) {
+            paused = true;
+            emitter.pause();
+        }
+        ArrayPrototypePush(values, args);
     }
     function finish() {
         if (ended) return;
         ended = true;
+        paused = false;
         removeListener(name, listener);
         if (node && name !== 'error') removeListener('error', error);
         for (let i = 0; i < close.length; i++) removeListener(close[i], finish);
@@ -668,7 +690,6 @@ export function on(
     function aborted() {
         if (!ended) error(abortError(signal!));
     }
-    if (signal !== undefined && signalState(signal).aborted) throw abortError(signal);
     addListener(name, listener);
     if (node && name !== 'error') addListener('error', error);
     for (let i = 0; i < close.length; i++) addListener(close[i], finish);
@@ -678,8 +699,14 @@ export function on(
     }
     return {
         next() {
-            if (values.length)
-                return PromiseResolve({ value: ArrayPrototypeShift(values), done: false });
+            if (values.length) {
+                const value = ArrayPrototypeShift(values);
+                if (paused && values.length < low) {
+                    emitter.resume();
+                    paused = false;
+                }
+                return PromiseResolve({ value, done: false });
+            }
             if (failed) {
                 failed = false;
                 return PromiseReject(failure);
