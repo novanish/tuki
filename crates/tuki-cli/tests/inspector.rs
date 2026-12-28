@@ -527,6 +527,56 @@ fn memory_errors_disconnect_and_reconnect() {
 }
 
 #[test]
+fn queued_reconnection_resumes_the_old_pause_before_attaching() {
+    let mut runtime = Runtime::start(
+        r#"globalThis.executed = true;
+while (!globalThis.reconnected) {
+    await new Promise(resolve => setTimeout(resolve, 1));
+}
+debugger;
+console.log('reconnected');
+"#,
+        "mjs",
+    );
+    let mut first = runtime.connect();
+    first.attach();
+    let mut second = runtime.connect();
+
+    // The evaluation reply is sent before execution. Hold the VM in evaluation while
+    // the socket thread queues the first disconnect and replacement attach.
+    first.ok(
+        "console",
+        "evaluateJSAsync",
+        json!({
+            "text": r#"{
+    const end = Date.now() + 200;
+
+    while (Date.now() < end) {}
+}"#,
+        }),
+    );
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = second.request("thread", "attach", json!({}));
+        if response.get("error").is_none() {
+            break;
+        }
+        assert_eq!(response["error"], "wrongState");
+        assert!(
+            Instant::now() < deadline,
+            "The old controller was not released"
+        );
+    }
+    second.evaluate("globalThis.reconnected = true", None);
+    let paused = second.event("paused");
+    assert_eq!(paused["why"]["type"], "debuggerStatement");
+    assert_eq!(second.evaluate("executed", None), true);
+    second.ok("thread", "resume", json!({}));
+    assert!(runtime.finish().contains("reconnected"));
+}
+
+#[test]
 fn cli_rejects_protocols_port_conflicts_and_denied_inspector() {
     for arguments in [
         vec!["--inspect-protocol=cdp", "-e", ""],

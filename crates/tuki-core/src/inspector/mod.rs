@@ -214,16 +214,22 @@ impl Inspector {
             .map(|(id, _)| *id)
             .collect();
         for id in closed {
-            if let Some(mut session) = sessions.remove(&id) {
-                session.detach(ctx);
-            }
-            if self.owner.get() == Some(id) {
-                self.owner.set(None);
-                self.initial_break.set(false);
-                ctx.vm()
-                    .debugger()
-                    .unwrap()
-                    .set_pause_on_exceptions(libjs_sys::libjs_rust::api::PauseOnExceptions::None);
+            self.disconnect(ctx, &mut sessions, id);
+        }
+    }
+
+    fn disconnect(&self, ctx: Ctx<'_>, sessions: &mut HashMap<u64, rdp::Session>, id: u64) {
+        if let Some(mut session) = sessions.remove(&id) {
+            session.detach(ctx);
+        }
+        if self.owner.get() == Some(id) {
+            self.owner.set(None);
+            self.initial_break.set(false);
+            let debugger = ctx.vm().debugger().unwrap();
+            debugger.set_pause_on_exceptions(libjs_sys::libjs_rust::api::PauseOnExceptions::None);
+            // Resume before processing a replacement connection's queued attach request.
+            if debugger.is_paused() {
+                debugger.continue_execution(ResumeMode::Continue);
             }
         }
     }
@@ -232,16 +238,7 @@ impl Inspector {
         let mut sessions = self.sessions.borrow_mut();
         match event {
             Event::Closed(id) => {
-                if let Some(mut session) = sessions.remove(&id) {
-                    session.detach(ctx);
-                }
-                if self.owner.get() == Some(id) {
-                    self.owner.set(None);
-                    self.initial_break.set(false);
-                    ctx.vm().debugger().unwrap().set_pause_on_exceptions(
-                        libjs_sys::libjs_rust::api::PauseOnExceptions::None,
-                    );
-                }
+                self.disconnect(ctx, &mut sessions, id);
             }
             Event::Packet(peer, packet) => {
                 if !peer.closed.load(Ordering::Acquire) {
