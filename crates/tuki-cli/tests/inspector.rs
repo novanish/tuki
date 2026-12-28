@@ -566,11 +566,26 @@ console.log(result);
 "#,
     )
     .unwrap();
-    // Canonical file identities follow symlinks, including macOS's /var -> /private/var.
-    let canonical = std::fs::canonicalize(&module).unwrap();
-    let url = reqwest::Url::from_file_path(canonical).unwrap().to_string();
     let mut client = runtime.connect();
     client.attach();
+    let sources = client.ok("thread", "sources", json!({}));
+    let entry = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| {
+            source["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/main.mjs"))
+        })
+        .unwrap();
+    // Use the target's spelling, including Windows short names and URL escaping.
+    // std::fs::canonicalize expands short names that the module loader preserves.
+    let url = reqwest::Url::parse(entry["url"].as_str().unwrap())
+        .unwrap()
+        .join("dynamic.mjs")
+        .unwrap()
+        .to_string();
     client.ok(
         "breakpoints",
         "setBreakpoint",
@@ -584,6 +599,14 @@ console.log(result);
     let paused = client.event("paused");
     assert_eq!(paused["why"]["type"], "breakpoint");
     assert_eq!(paused["frame"]["where"]["line"], 4);
+    let sources = client.ok("thread", "sources", json!({}));
+    let module_source = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["actor"] == paused["frame"]["where"]["actor"])
+        .unwrap();
+    assert_eq!(module_source["url"], url);
     let mut entered = false;
     for _ in 0..8 {
         client.ok("thread", "resume", json!({"resumeLimit":{"type":"step"}}));
