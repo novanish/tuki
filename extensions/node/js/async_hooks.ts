@@ -16,7 +16,6 @@ const {
     Error,
     NumberIsSafeInteger,
     ObjectDefineProperties,
-    ObjectDefineProperty,
     ObjectFreeze,
     ObjectIs,
     RangeError,
@@ -30,18 +29,6 @@ type Callback<T, A extends unknown[]> = (...args: A) => T;
 
 function validate(fn: unknown): asserts fn is Function {
     if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
-}
-
-function bindContext<F extends Function>(context: Context, fn: F, thisArg?: unknown): F {
-    validate(fn);
-    const bound = function bound(this: unknown, ...args: unknown[]) {
-        return inContext(context, fn, thisArg === undefined ? this : thisArg, args);
-    };
-    ObjectDefineProperty(bound, 'length', {
-        value: fn.length,
-        configurable: true,
-    });
-    return bound as unknown as F;
 }
 
 export class AsyncLocalStorage<T = unknown> {
@@ -96,7 +83,7 @@ export class AsyncLocalStorage<T = unknown> {
     }
 
     static bind<F extends Function>(fn: F): F {
-        return bindContext(capture(), fn);
+        return AsyncResource.bind(fn);
     }
 
     static snapshot() {
@@ -600,8 +587,8 @@ export class AsyncResource {
         return bound as unknown as F;
     }
 
-    static bind<F extends Function>(fn: F, type = 'bound-anonymous-fn', thisArg?: unknown): F {
-        return new AsyncResource(type).bind(fn, thisArg);
+    static bind<F extends Function>(fn: F, type?: string, thisArg?: unknown): F {
+        return new AsyncResource(type || fn.name || 'bound-anonymous-fn').bind(fn, thisArg);
     }
 
     emitDestroy(): this {
