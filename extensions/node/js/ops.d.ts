@@ -1,4 +1,6 @@
 declare module 'tuki:node/ops' {
+    export function processPrintDiagnostic(message: string): boolean;
+    export function consoleWindowsColorDepth(): number;
     /** Whether `node:util` colors inspected values by default. */
     export function workerMarkUncloneable(object: object): void;
     export function workerMarkUntransferable(object: object): void;
@@ -14,7 +16,7 @@ declare module 'tuki:node/ops' {
         transfer: number[],
         permissions: string | undefined,
     ): [number, number];
-    export function consoleColorsEnabled(): boolean;
+    export function consoleIsTerminal(): boolean;
     export function utilSystemErrors(): any[];
 
     export interface ProcessConfig {

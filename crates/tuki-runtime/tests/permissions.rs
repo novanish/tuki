@@ -3,6 +3,221 @@ use tuki_runtime::{
     permissions::{PermissionDescriptor, PermissionKind, PermissionsContainer},
 };
 
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn internal_console_configuration_does_not_authorize_public_environment_access() {
+    let policy = PermissionsContainer::builder()
+        .deny(PermissionDescriptor::category(PermissionKind::Env))
+        .build();
+    let config = tuki_runtime::ProcessConfig {
+        env: vec![
+            ("HOME".into(), "/protected/home".into()),
+            ("FORCE_COLOR".into(), "0".into()),
+        ],
+        ..Default::default()
+    };
+    let mut runtime = builder().permissions(policy).state(config).build().unwrap();
+
+    runtime.execute_main(r#"
+        import process from 'node:process';
+        import { getBuiltinModule } from 'node:process';
+        console.log('ordinary output');
+        console.error('ordinary error output');
+        for (const read of [() => process.env.HOME, () => process.env.FORCE_COLOR]) {
+            let denied = false;
+            try { read(); } catch (error) { denied = error.code === 'ERR_ACCESS_DENIED'; }
+            if (!denied) throw Error('Public environment access bypassed its denial');
+        }
+        if ('internalEnvironment' in process || 'internalEnvironment' in getBuiltinModule('process')) {
+            throw Error('Private environment accessor leaked');
+        }
+        for (const specifier of ['tuki:node/process-core', 'tuki:node/tty-color', 'tuki:node/environment']) {
+            let rejected = false;
+            try { await import(specifier); } catch { rejected = true; }
+            if (!rejected) throw Error('Private environment module was accessible');
+        }
+    "#, Some("private-environment.mjs")).await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn cached_system_information_rechecks_revoked_permissions() {
+    let policy = PermissionsContainer::builder()
+        .allow(PermissionDescriptor::new(PermissionKind::Sys, "os-release").unwrap())
+        .build();
+    let mut runtime = builder().permissions(policy).build().unwrap();
+
+    runtime
+        .execute_main(
+            r#"
+        import os from 'node:os';
+        import Tuki from 'tuki:runtime';
+
+        if (typeof os.release() !== 'string') throw Error('Missing OS release');
+        Tuki.permissions.revokeSync({ name: 'sys', kind: 'os-release' });
+        for (const query of [os.release, os.type, os.version, os.machine]) {
+            let denied = false;
+            try {
+                query();
+            } catch (error) {
+                denied = error.code === 'ERR_ACCESS_DENIED';
+            }
+            if (!denied) throw Error('Cached OS information bypassed revocation');
+        }
+    "#,
+            Some("system-information.mjs"),
+        )
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn external_source_maps_require_live_read_permission() {
+    for allowed in [false, true] {
+        let fixture = support::Fixture::new();
+        fixture.write(
+            "dep.mjs",
+            "export const value = 42;\n//# sourceMappingURL=secret.map\n",
+        );
+        let map = fixture.write("secret.map", r#"{"version":3,"sources":["original.ts"],"sourcesContent":["protected source"],"names":[],"mappings":"AAAA"}"#);
+        let policy = PermissionsContainer::builder();
+        let policy = if allowed {
+            policy.allow(
+                PermissionDescriptor::new(PermissionKind::Read, map.to_str().unwrap()).unwrap(),
+            )
+        } else {
+            policy
+        }
+        .build();
+        let mut runtime = builder().permissions(policy).build().unwrap();
+        let source = format!(
+            r#"
+            import './dep.mjs';
+            import {{ findSourceMap }} from 'node:module';
+            import Tuki from 'tuki:runtime';
+
+            const url = new URL('./dep.mjs', import.meta.url).href;
+            const map = findSourceMap(url);
+            equal(map !== undefined, {allowed});
+            Tuki.permissions.revokeSync({{ name: 'read' }});
+            equal(findSourceMap(url), undefined);
+        "#
+        );
+
+        fixture
+            .run_entry(&mut runtime, "source-map-permissions.mjs", &source)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn trusted_environment_reads_do_not_invoke_application_prototypes() {
+    let config = tuki_runtime::ProcessConfig {
+        env: vec![("FORCE_COLOR".into(), "0".into())],
+        ..Default::default()
+    };
+    let mut runtime = builder()
+        .permissions(PermissionsContainer::builder().deny_all().build())
+        .state(config)
+        .build()
+        .unwrap();
+
+    runtime.execute_main(r#"
+        const define = Object.defineProperty;
+        const prototype = Object.prototype;
+        let leaked = false;
+        define(prototype, 'TERM', {
+            get() {
+                leaked = true;
+                return this;
+            },
+            configurable: true,
+        });
+        try {
+            console.log('safe terminal detection');
+            process.emitWarning('safe warning configuration');
+        } finally {
+            delete prototype.TERM;
+        }
+        if (leaked) throw Error('Private environment invoked an inherited getter');
+        const exports = await import('node:process');
+        for (const key of ['internalEnvironment', 'consumeInternalEnvironment']) {
+            if (key in exports || key in exports.default) throw Error('Private environment export leaked');
+        }
+    "#, Some("environment-prototypes.mjs")).await.unwrap();
+}
+
+#[cfg(feature = "standard")]
+#[tokio::test]
+async fn permission_metadata_ignores_javascript_stack_configuration() {
+    use std::sync::{Arc, Mutex};
+    use tuki_runtime::permissions::{PermissionDecision, PermissionPrompter, PermissionRequest};
+
+    struct Capture(Arc<Mutex<Vec<PermissionRequest>>>);
+    impl PermissionPrompter for Capture {
+        fn prompt(&self, request: &PermissionRequest) -> PermissionDecision {
+            self.0.lock().unwrap().push(request.clone());
+            PermissionDecision::Allow
+        }
+    }
+
+    for limit in [0, 1, 3, 10] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let policy = PermissionsContainer::builder()
+            .prompter(Capture(requests.clone()))
+            .build();
+        let mut runtime = builder()
+            .permissions(policy)
+            .permission_stack_trace_limit(limit)
+            .stack_trace_limit(2)
+            .build()
+            .unwrap();
+
+        runtime
+            .execute_main(
+                r#"
+            Error.stackTraceLimit = 0;
+            Error.prepareStackTrace = () => { throw Error('Untrusted formatter was called'); };
+            function recursive(depth) {
+                if (depth > 0) return recursive(depth - 1);
+                return process.env.PERMISSION_TEST;
+            }
+            recursive(20);
+        "#,
+                Some("permission-origin.mjs"),
+            )
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.descriptor.kind(), PermissionKind::Env);
+        assert_eq!(
+            request.descriptor.resource().as_deref(),
+            Some("PERMISSION_TEST")
+        );
+        assert_eq!(request.api_name.as_deref(), Some("process.env"));
+        assert!(request.runtime_id.is_some());
+        assert_eq!(request.stack.len(), limit);
+        for frame in &request.stack {
+            assert_eq!(frame.function.as_deref(), Some("recursive"));
+            assert!(
+                frame
+                    .file
+                    .as_deref()
+                    .unwrap()
+                    .contains("permission-origin.mjs")
+            );
+            assert!(frame.line.is_some());
+            assert!(frame.column.is_some());
+        }
+    }
+}
+
 #[tokio::test]
 async fn runtime_module_uses_the_hosts_container() {
     let policy = PermissionsContainer::builder()

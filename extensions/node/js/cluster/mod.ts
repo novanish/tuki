@@ -1,7 +1,7 @@
 import { primordials } from 'tuki:core/primordials';
 import { EventEmitter } from 'node:events';
 import { fork as forkProcess } from 'node:child_process';
-import process from 'tuki:node/process-core';
+import process, { internalEnvironment } from 'tuki:node/process-core';
 import { codedError, invalidArgType } from 'tuki:node/errors';
 import { Worker, getWorker, isControl } from 'tuki:node-stream/cluster-worker';
 import { handleServerMessage, releaseWorkerServers } from 'tuki:node-stream/cluster-shared';
@@ -25,12 +25,11 @@ export const isPrimary = !isWorker;
 export const isMaster = isPrimary;
 export const SCHED_NONE = 1;
 export const SCHED_RR = 2;
+const configuredSchedulingPolicy = internalEnvironment().NODE_CLUSTER_SCHED_POLICY;
 export let schedulingPolicy =
-    primordials.ObjectGetOwnPropertyDescriptor(process.env, 'NODE_CLUSTER_SCHED_POLICY')?.value ===
-    'none'
+    configuredSchedulingPolicy === 'none'
         ? SCHED_NONE
-        : primordials.ObjectGetOwnPropertyDescriptor(process.env, 'NODE_CLUSTER_SCHED_POLICY')
-                ?.value === 'rr'
+        : configuredSchedulingPolicy === 'rr'
           ? SCHED_RR
           : process.platform === 'win32'
             ? SCHED_NONE

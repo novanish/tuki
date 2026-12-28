@@ -1094,10 +1094,10 @@ impl ChachaState {
 }
 
 enum Engine {
-    Block(BlockState),
-    Stream(StreamState),
-    Gcm(GcmState),
-    Chacha(ChachaState),
+    Block(Box<BlockState>),
+    Stream(Box<StreamState>),
+    Gcm(Box<GcmState>),
+    Chacha(Box<ChachaState>),
 }
 
 pub struct CipherState {
@@ -1193,13 +1193,13 @@ impl CipherState {
                     BlockCipher::EcbDecrypt(EcbDecrypt::new(key)?)
                 };
 
-                Engine::Block(BlockState {
+                Engine::Block(Box::new(BlockState {
                     cipher,
                     encrypt,
                     auto_padding: true,
                     pending: Vec::new(),
                     finalized: false,
-                })
+                }))
             }
             Mode::Cbc => {
                 let Some(iv) = iv else {
@@ -1216,13 +1216,13 @@ impl CipherState {
                     BlockCipher::CbcDecrypt(CbcDecrypt::new(key, iv)?)
                 };
 
-                Engine::Block(BlockState {
+                Engine::Block(Box::new(BlockState {
                     cipher,
                     encrypt,
                     auto_padding: true,
                     pending: Vec::new(),
                     finalized: false,
-                })
+                }))
             }
             Mode::Ctr | Mode::Ofb | Mode::Cfb => {
                 let Some(iv) = iv else {
@@ -1241,17 +1241,17 @@ impl CipherState {
                     _ => unreachable!("matched above"),
                 };
 
-                Engine::Stream(StreamState {
+                Engine::Stream(Box::new(StreamState {
                     mode,
                     finalized: false,
-                })
+                }))
             }
             Mode::Gcm => {
                 let Some(iv) = iv else {
                     return Err(invalid_iv());
                 };
 
-                Engine::Gcm(GcmState::new(encrypt, key, iv, tag_len)?)
+                Engine::Gcm(Box::new(GcmState::new(encrypt, key, iv, tag_len)?))
             }
             Mode::Chacha20Poly1305 => {
                 let Some(iv) = iv else {
@@ -1262,7 +1262,7 @@ impl CipherState {
                     return Err(invalid_iv());
                 }
 
-                Engine::Chacha(ChachaState::new(encrypt, key, iv, tag_len)?)
+                Engine::Chacha(Box::new(ChachaState::new(encrypt, key, iv, tag_len)?))
             }
         };
 

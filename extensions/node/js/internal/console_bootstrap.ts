@@ -1,10 +1,11 @@
 import { primordials } from 'tuki:core/primordials';
+import { internalEnvironment } from 'tuki:node/environment';
 import { channel } from 'node:diagnostics_channel';
 import { commonjsBuiltin } from 'tuki:core/ops';
 import { console, configureConsole } from 'tuki:console/console';
-import { consoleColorsEnabled } from 'tuki:node/ops';
-import { registerWarningWriter } from 'tuki:node/stdio-config';
-import { getColorDepth } from 'tuki:node/tty-color';
+import { processPrintDiagnostic } from 'tuki:node/ops';
+import { registerWarningWriter, isDefaultStdio } from 'tuki:node/stdio-config';
+import { consoleColorsEnabled, getColorDepth } from 'tuki:node/tty-color';
 import { refreshBuiltinObjectNames } from 'tuki:node/inspect';
 
 let processModule: any;
@@ -33,7 +34,7 @@ configureConsole({
             return consoleColorsEnabled();
         }
         if (
-            primordials.ObjectGetOwnPropertyDescriptor(processObject().env, 'FORCE_COLOR')
+            primordials.ObjectGetOwnPropertyDescriptor(internalEnvironment(), 'FORCE_COLOR')
                 ?.value !== undefined
         ) {
             return getColorDepth() > 2;
@@ -52,7 +53,7 @@ configureConsole({
         if (
             stream?.isTTY &&
             typeof stream.write === 'function' &&
-            primordials.ObjectGetOwnPropertyDescriptor(processObject().env, 'TERM')?.value !==
+            primordials.ObjectGetOwnPropertyDescriptor(internalEnvironment(), 'TERM')?.value !==
                 'dumb'
         ) {
             stream.write('\x1b[1;1H');
@@ -61,4 +62,8 @@ configureConsole({
     },
 });
 
-registerWarningWriter(console.error);
+const writeWarning = console.error;
+registerWarningWriter((message) => {
+    if (isDefaultStdio(2, console._stderr) && processPrintDiagnostic(message)) return;
+    writeWarning(message);
+});

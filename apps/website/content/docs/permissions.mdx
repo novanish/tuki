@@ -69,6 +69,46 @@ Combining `--allow-all` and `--deny-all` denies everything.
 For unattended execution, use `--no-prompt` with the minimum grants your application
 needs. `--no-prompt` by itself enables the policy without granting any category.
 
+## Interactive prompts
+
+Prompts appear only when stdin and stderr are terminals. They temporarily own stdin,
+including when a REPL or stream read is pending. The previous terminal mode is restored
+after the decision. Ctrl+C, Ctrl+D and closed input deny the request.
+
+| Decision | Effect                                                   |
+| -------- | -------------------------------------------------------- |
+| `y`      | Allow this resource.                                     |
+| `A`      | Allow this permission category, except explicit denials. |
+| `n`      | Deny this resource.                                      |
+| `N`      | Deny this permission category.                           |
+
+The prompt identifies the requesting API, links to this page, and suggests a scoped
+allow flag. For names containing commas or quotes, scoped flags also accept one
+JSON string as their value. Quote the complete argument for your shell:
+
+```sh
+tuki '--allow-read="./data/first,second.txt"' main.mjs
+```
+
+Suggestions use POSIX shell quoting on macOS and Linux, and PowerShell quoting on Windows.
+
+Permission stacks are hidden by default. Set `TUKI_TRACE_PERMISSIONS=1` in the host
+environment to display them. This changes only CLI presentation. Rust prompters still
+receive structured frames. `--permission-stack-trace-limit=NUMBER` controls collection,
+defaults to 10, and accepts non-negative integers. Use 0 to disable collection.
+Application changes to `Error.stackTraceLimit` or `Error.prepareStackTrace` do not affect
+permission metadata.
+
+Terminal capability detection and runtime warning configuration use a private environment
+view. Console output does not request environment permission for color configuration.
+Public environment reads, writes and application-facing APIs such as `os.homedir()`
+still enforce the environment policy.
+
+External source map files require an existing read grant. Stack formatting does not
+open another permission prompt. Without that grant, stacks use the generated source
+location and `module.findSourceMap()` does not expose the protected map. Inline maps
+and maps generated while compiling TypeScript remain available.
+
 ## Permission categories
 
 Each category has an allow flag and a deny flag. The names in the first column are
@@ -281,14 +321,19 @@ Tuki can ask for access when an operation requires a permission that has neither
 been granted nor explicitly denied. The CLI prompts only when both standard input
 and standard error are terminals, and prompting has not been disabled.
 
-A prompt includes the requested permission, the requesting API when available and
-the JavaScript stack with source-mapped locations where available. For example:
+A prompt includes the requested permission and requesting API when available.
+Stack traces are optional, as described in [Interactive prompts](#interactive-prompts).
+For example:
 
 ```text
-Tuki requests "read access to /project/data/message.txt"
-  requested by "read_file_async"
-  at "<anonymous>" ("/project/main.mjs":3:19)
-[y] allow, [A] allow category, [n] deny, [N] deny category:
+┏ ⚠ Tuki requests read access to "/project/data/message.txt".
+┠─ Requested by `node:fs.readFile` API.
+┠─ Set TUKI_TRACE_PERMISSIONS=1 to see a stack trace.
+┠─ Learn more at: https://tuki.js.org/docs/permissions#filesystem
+┠─ Run again with '--allow-read="/project/data/message.txt"' to bypass this prompt.
+┠─ y: allow this resource; A: allow this category.
+┠─ n: deny this resource; N: deny this category.
+┗ Allow? [y/A/n/N] >
 ```
 
 | Response | Effect                                                       |
@@ -598,9 +643,11 @@ Each frame has optional function, file, line and column fields. The host can ins
 these to explain why access was requested.
 
 The prompter must implement `Send + Sync`. It is called without the policy lock held
-and may run on a blocking worker thread. A prompt must not recursively request a new
-permission on the same policy. Queries are safe. Serialize UI access if your prompter
-is shared by independent policies.
+and may run on a blocking worker thread. Recursive requests on the prompting thread
+reuse existing grants. Requests needing another decision fail closed before entering
+the prompt serialization lock, including requests through other policies. Unwinding
+restores the recursion guard. Serialize UI access if your prompter is shared by
+independent policies.
 
 For custom worker factories, pass the policy from `WorkerContext::permissions()` to
 the child runtime builder so its parent authorization ceiling is preserved.
@@ -651,6 +698,33 @@ or `check_net(ctx, host, port, api)` for dynamic checks that prompt and return a
 JavaScript permission error when denied. For an operation that queues work or acquires
 resources later, authorization at the call boundary may not be sufficient. Validate
 the actual resource being used at the relevant point.
+
+### Prompt metadata and recursion
+
+A `PermissionRequest` contains its descriptor, requesting API, structured source frames,
+runtime ID and worker ID when available. Frames contain function names, source identifiers,
+and line and column numbers. Built-in sources use stable `ext:` identifiers rather than
+build-machine paths.
+
+Configure collection through the builder independently of JavaScript error stacks:
+
+```rust
+let runtime = tuki_runtime::builder()
+    .permission_stack_trace_limit(10)
+    .stack_trace_limit(20)
+    .build()?;
+```
+
+A custom prompter can use existing grants and query policies. If it recursively requests
+another permission decision on the same thread, that request is denied without invoking
+another prompter or changing its policy. This also applies to inherited and independent
+policies. Independent concurrent requests remain serialized per policy. Prompt state is
+released when a custom prompter unwinds.
+
+`request.cancellation` notifies a host UI when execution is interrupted or the runtime
+shuts down. Register a callback with `on_cancel()` and keep the returned registration
+alive while the dialog is open. An asynchronous permission request also cancels when
+its owning execution is cancelled. A cancelled request cannot commit a later approval.
 
 ## Security limitations
 

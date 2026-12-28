@@ -1,8 +1,45 @@
 use tuki_core::{
     extension, op,
     permissions::{self, PermissionDescriptor, PermissionKind, PermissionState, PermissionStatus},
-    values::{Ctx, Error, IntoJs, Object, Opt, Promise, Result, Value},
+    values::{Ctx, Error, Function, IntoJs, Object, Opt, Persistent, Promise, Result, Value},
 };
+
+fn sleep_duration(value: Value<'_>) -> Result<std::time::Duration> {
+    let milliseconds = value
+        .as_number()
+        .ok_or_else(|| Error::type_error("Sleep duration must be a number"))?;
+    if !milliseconds.is_finite() || !(0.0..=2_147_483_647.0).contains(&milliseconds) {
+        return Err(Error::range_error(
+            "Sleep duration must be finite and between 0 and 2147483647 milliseconds",
+        ));
+    }
+    Ok(std::time::Duration::from_millis(milliseconds as u64))
+}
+
+#[op]
+fn sleep_async<'js>(ctx: Ctx<'js>, milliseconds: Value<'js>) -> Result<Promise<'js>> {
+    let duration = sleep_duration(milliseconds)?;
+    let promise = Promise::new(ctx)?;
+    let pending = Persistent::save(promise.as_value());
+    let callback = Function::new(ctx, "sleep", 0, move |arguments| {
+        let ctx = arguments.ctx();
+        let promise: Promise = pending.restore(ctx)?;
+        promise.resolve(ctx.undefined())?;
+        Ok(ctx.undefined())
+    })?;
+    tuki_core::scheduling::schedule_timer(
+        ctx,
+        callback,
+        tuki_core::scheduling::TimerKind::Timeout(duration),
+    )?;
+    Ok(promise)
+}
+
+#[op]
+fn sleep_sync(milliseconds: Value<'_>) -> Result<()> {
+    std::thread::sleep(sleep_duration(milliseconds)?);
+    Ok(())
+}
 
 fn descriptor(name: &str, resource: Option<&str>) -> Result<PermissionDescriptor> {
     let kind = PermissionKind::from_name(name)
@@ -62,6 +99,7 @@ fn request_permission(ctx: Ctx<'_>, name: String, resource: Opt<String>) -> Resu
 }
 
 struct OwnedStatus(PermissionStatus);
+
 impl<'js> IntoJs<'js> for OwnedStatus {
     fn into_js(self, ctx: Ctx<'js>) -> Result<Value<'js>> {
         status(ctx, self.0)?.into_js(ctx)
@@ -76,11 +114,17 @@ fn request_permission_async<'js>(
 ) -> Result<Promise<'js>> {
     let descriptor = descriptor(&name, resource.0.as_deref())?;
     let container = permissions::current(ctx)?;
-    let origin = permissions::origin(ctx, "Tuki.permissions.request");
+    let mut origin = permissions::capture_origin(ctx, "Tuki.permissions.request");
+    let scope = origin.cancellation.scope();
+    origin.cancellation = scope.cancellation();
     tuki_core::ops::spawn(ctx, async move {
-        tokio::task::spawn_blocking(move || OwnedStatus(container.request(&descriptor, || origin)))
-            .await
-            .map_err(|error| error.to_string())
+        let result = tokio::task::spawn_blocking(move || {
+            OwnedStatus(container.request_with_metadata(&descriptor, || origin))
+        })
+        .await
+        .map_err(|error| error.to_string());
+        drop(scope);
+        result
     })
 }
 
@@ -92,7 +136,7 @@ fn revoke_permission(ctx: Ctx<'_>, name: String, resource: Opt<String>) -> Resul
 
 extension! {
     name = "runtime",
-    ops = [permission_resource, query_permission, request_permission, request_permission_async, revoke_permission],
+    ops = [sleep_async, sleep_sync, permission_resource, query_permission, request_permission, request_permission_async, revoke_permission],
     modules = {
         tuki {
             Strict "runtime" => ts("mod.ts"),

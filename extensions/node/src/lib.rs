@@ -1,7 +1,7 @@
 use std::io::{self, IsTerminal};
 
 use tuki_core::values::{self, Ctx};
-use tuki_core::{extension, op, state};
+use tuki_core::{extension, op};
 
 pub mod console;
 pub mod crypto;
@@ -40,18 +40,18 @@ use glob::{glob_compile, glob_match, glob_parts, glob_sets, glob_test, path_matc
 pub use host_title::{enable_host_process_title, set_host_process_title};
 use host_title::{process_set_title, process_title};
 use os::{
-    os_available_parallelism, os_constants, os_cpus, os_endianness, os_free_memory,
-    os_get_priority, os_hostname, os_information, os_loadavg, os_network_interfaces,
-    os_set_priority, os_total_memory, os_uptime, os_user_info,
+    console_windows_color_depth, os_available_parallelism, os_constants, os_cpus, os_endianness,
+    os_free_memory, os_get_priority, os_hostname, os_information, os_loadavg,
+    os_network_interfaces, os_set_priority, os_total_memory, os_uptime, os_user_info,
 };
 pub use process::{ProcessChdir, ProcessConfig, ProcessUmask};
 use process::{
     navigator_identity, process_chdir, process_check_env, process_config, process_credentials,
     process_cwd, process_dlopen, process_env_allowed, process_exit, process_groups, process_hrtime,
     process_kill, process_memory_usage, process_permission_drop, process_permission_has,
-    process_permissions_enabled, process_print_warning, process_register_lifecycle,
-    process_resource_usage, process_rss, process_set_exit_code, process_umask, process_uptime,
-    queue_next_tick,
+    process_permissions_enabled, process_print_diagnostic, process_print_warning,
+    process_register_lifecycle, process_resource_usage, process_rss, process_set_exit_code,
+    process_umask, process_uptime, queue_next_tick,
 };
 use sea::{sea_asset, sea_asset_keys, sea_is_sea};
 
@@ -106,148 +106,10 @@ fn initialize(ctx: Ctx<'_>) -> values::Result<()> {
     process::install(ctx)
 }
 
-/// Whether `node:util` colors inspected values by default. Color settings come from the
-/// runtime's process environment, not the host's.
+/// A worker's standard streams are redirected and never host terminals.
 #[op]
-fn console_colors_enabled(ctx: Ctx<'_>) -> values::Result<bool> {
-    // A worker's stdout is a pipe to the parent thread, never a terminal.
-    let terminal = tuki_core::stdio::redirected(ctx).is_none() && io::stdout().is_terminal();
-
-    state::with_state(ctx, |state| {
-        let config = state.get::<ProcessConfig>().ok();
-        let variable = |name: &str| config.as_ref().and_then(|config| config.variable(name));
-
-        Ok(console_colors(variable, terminal))
-    })
-}
-
-/// Whether `console` output is colored, following Node's `getColorDepth() > 2` check
-/// for its default `colorMode: 'auto'`.
-fn console_colors<'a>(variable: impl Fn(&str) -> Option<&'a str>, terminal: bool) -> bool {
-    let set = |name: &str| variable(name).is_some_and(|value| !value.is_empty());
-
-    if let Some(force) = variable("FORCE_COLOR") {
-        return matches!(force, "" | "1" | "true" | "2" | "3");
-    }
-
-    if !terminal || set("NODE_DISABLE_COLORS") || set("NO_COLOR") {
-        return false;
-    }
-
-    let term = variable("TERM");
-
-    if term == Some("dumb") {
-        return false;
-    }
-
-    // Windows 10 and later terminals support at least 256 colors.
-    if cfg!(windows) || set("TMUX") {
-        return true;
-    }
-
-    if set("CI") {
-        const CI_SERVICES: [&str; 8] = [
-            "APPVEYOR",
-            "BUILDKITE",
-            "CIRCLECI",
-            "DRONE",
-            "GITEA_ACTIONS",
-            "GITHUB_ACTIONS",
-            "GITLAB_CI",
-            "TRAVIS",
-        ];
-
-        return CI_SERVICES.iter().any(|name| variable(name).is_some())
-            || variable("CI_NAME") == Some("codeship");
-    }
-
-    if let Some(version) = variable("TEAMCITY_VERSION") {
-        return teamcity_supports_color(version);
-    }
-
-    if matches!(
-        variable("TERM_PROGRAM"),
-        Some("iTerm.app" | "HyperTerm" | "MacTerm" | "Apple_Terminal")
-    ) {
-        return true;
-    }
-
-    if matches!(variable("COLORTERM"), Some("truecolor" | "24bit")) {
-        return true;
-    }
-
-    if let Some(term) = term
-        && color_terminal(term)
-    {
-        return true;
-    }
-
-    set("COLORTERM")
-}
-
-/// Node's `TERM` name table and patterns for terminals with at least 16 colors.
-fn color_terminal(term: &str) -> bool {
-    const NAMES: [&str; 17] = [
-        "eterm",
-        "cons25",
-        "console",
-        "cygwin",
-        "dtterm",
-        "gnome",
-        "hurd",
-        "jfbterm",
-        "konsole",
-        "kterm",
-        "mlterm",
-        "mosh",
-        "putty",
-        "st",
-        "rxvt-unicode-24bit",
-        "terminator",
-        "xterm-kitty",
-    ];
-    const PREFIXES: [&str; 5] = ["rxvt", "screen", "xterm", "vt100", "vt220"];
-    const CONTAINS: [&str; 4] = ["ansi", "color", "linux", "direct"];
-
-    if term.contains("truecolor") {
-        return true;
-    }
-
-    let term = term.to_ascii_lowercase();
-
-    NAMES.contains(&term.as_str())
-        || PREFIXES.iter().any(|prefix| term.starts_with(prefix))
-        || CONTAINS.iter().any(|part| term.contains(part))
-        || console_size_name(&term)
-}
-
-/// Matches `/^con[0-9]*x[0-9]/`, such as `con132x43`.
-fn console_size_name(term: &str) -> bool {
-    let Some(rest) = term.strip_prefix("con") else {
-        return false;
-    };
-    let rest = rest.trim_start_matches(|character: char| character.is_ascii_digit());
-
-    rest.strip_prefix('x')
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|character| character.is_ascii_digit())
-}
-
-/// Matches `/^(9\.(0*[1-9]\d*)\.|\d{2,}\.)/`. TeamCity 9.1 added ANSI colors.
-fn teamcity_supports_color(version: &str) -> bool {
-    let major_digits = version.chars().take_while(char::is_ascii_digit).count();
-
-    if major_digits >= 2 {
-        return version[major_digits..].starts_with('.');
-    }
-
-    let Some(minor) = version.strip_prefix("9.") else {
-        return false;
-    };
-    let minor_digits = minor.chars().take_while(char::is_ascii_digit).count();
-
-    !minor[..minor_digits].trim_start_matches('0').is_empty()
-        && minor[minor_digits..].starts_with('.')
+fn console_is_terminal(ctx: Ctx<'_>) -> bool {
+    tuki_core::stdio::redirected(ctx).is_none() && io::stdout().is_terminal()
 }
 
 extension! {
@@ -256,7 +118,8 @@ extension! {
     dependencies = ["encoding", "webidl", "blob", "events", "workers", "inspect"],
     grants = ["fs", "node-crypto", "node-console", "node-url", "node-stream", "node-net", "node-dgram", "node-dns", "node-ffi", "node-sqlite", "node-test", "node-tls", "node-http", "node-zlib", "node-wasi"],
     ops = [
-        console_colors_enabled,
+        console_is_terminal,
+        console_windows_color_depth,
         util_system_errors,
         navigator_identity,
         parse_env_entries,
@@ -283,6 +146,7 @@ extension! {
         process_credentials,
         process_groups,
         process_print_warning,
+        process_print_diagnostic,
         process_register_lifecycle,
         process_signal_start,
         process_signal_wait,
@@ -321,6 +185,7 @@ extension! {
             Private "node/buffer-accessors" => ts("buffer/accessors.ts"),
             Private "node/bootstrap" => ts("internal/bootstrap.ts"),
             Private "node/process-core" => ts("process/core.ts"),
+            Private "node/environment" => ts("process/environment.ts"),
             Private "node/warnings" => ts("process/warnings.ts"),
             Private "node/stdio-config" => ts("process/stdio_config.ts"),
             Private "node/mime" => ts("util/mime.ts"),
@@ -367,28 +232,4 @@ extension! {
         }
     },
     bootstrap = ["tuki:node/bootstrap"],
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{console_size_name, teamcity_supports_color};
-
-    #[test]
-    fn console_size_names_follow_node_pattern() {
-        assert!(console_size_name("con132x43"));
-        assert!(console_size_name("conx2"));
-        assert!(!console_size_name("con132x"));
-        assert!(!console_size_name("console"));
-    }
-
-    #[test]
-    fn teamcity_versions_follow_node_pattern() {
-        assert!(teamcity_supports_color("9.1.0"));
-        assert!(teamcity_supports_color("9.01."));
-        assert!(teamcity_supports_color("10.0"));
-        assert!(!teamcity_supports_color("9.0.5"));
-        assert!(!teamcity_supports_color("9.0"));
-        assert!(!teamcity_supports_color("8.10."));
-        assert!(!teamcity_supports_color("10"));
-    }
 }

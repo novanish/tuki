@@ -3,7 +3,7 @@ import { inspect, formatWithOptions, type InspectOptions } from 'node:util';
 import { enqueueMicrotask } from 'tuki:core/ops';
 import { createTextDecoder, nodeEncode, textDecode } from 'tuki:encoding/ops';
 import { readFileAsync } from 'tuki:fs/ops';
-import { consoleColorsEnabled } from 'tuki:node/ops';
+import { consoleColorsEnabled } from 'tuki:node/tty-color';
 import { scheduleTimer } from 'tuki:timers/ops';
 import { double, later } from 'tuki:probe/ops';
 

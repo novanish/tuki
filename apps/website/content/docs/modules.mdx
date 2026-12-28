@@ -684,7 +684,7 @@ Limitations:
   `isConstructor()`, `isAsync()`, `isEval()` and `isPromiseAll()` return false, and the
   enclosing line and column are null.
 - Some simple built-ins, such as `JSON.parse`, run without their own execution context
-  in LibJS, so errors they throw have no native frame for them.
+  in LibJS, so errors they throw record an anonymous native frame instead of the function name.
 - After an `await` resumes, LibJS can report the async function twice instead of V8's
   `at async caller` frame. Tuki cannot tell the duplicate apart through the API.
 - Source locations retain LibJS's precision and Oxc's mapping precision. A call may point

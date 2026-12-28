@@ -220,9 +220,9 @@ pub fn read_file_sync<'js>(ctx: Ctx<'js>, path: String, flags: i32) -> Result<Va
         tuki_core::permissions::PermissionKind::Read,
         &path,
         open_access_mode(flags),
-        "read_file_sync",
+        "node:fs.readFileSync",
     )?;
-    check_open_permissions(ctx, &path, flags, "read_file_sync", &mut access)?;
+    check_open_permissions(ctx, &path, flags, "node:fs.readFileSync", &mut access)?;
     let vfs = tuki_core::vfs::current(ctx)?;
 
     match read_file(&access, vfs.as_deref(), &path, flags) {
@@ -240,9 +240,9 @@ pub fn read_file_async<'js>(ctx: Ctx<'js>, path: String, flags: i32) -> Result<P
         tuki_core::permissions::PermissionKind::Read,
         &path,
         open_access_mode(flags),
-        "read_file_async",
+        "node:fs.readFile",
     )?;
-    check_open_permissions(ctx, &path, flags, "read_file_async", &mut access)?;
+    check_open_permissions(ctx, &path, flags, "node:fs.readFile", &mut access)?;
     let vfs = tuki_core::vfs::current(ctx)?;
 
     ops::spawn(ctx, async move {
@@ -270,9 +270,9 @@ pub fn write_file_sync<'js>(
         tuki_core::permissions::PermissionKind::Write,
         &path,
         open_access_mode(flags),
-        "write_file_sync",
+        "node:fs.writeFileSync",
     )?;
-    check_open_permissions(ctx, &path, flags, "write_file_sync", &mut access)?;
+    check_open_permissions(ctx, &path, flags, "node:fs.writeFileSync", &mut access)?;
     let vfs = tuki_core::vfs::current(ctx)?;
     // SAFETY: The private wrapper snapshots shared inputs. Only Rust filesystem
     // work runs while the rooted bytes are borrowed.
@@ -301,9 +301,9 @@ pub fn write_file_async<'js>(
         tuki_core::permissions::PermissionKind::Write,
         &path,
         open_access_mode(flags),
-        "write_file_async",
+        "node:fs.writeFile",
     )?;
-    check_open_permissions(ctx, &path, flags, "write_file_async", &mut access)?;
+    check_open_permissions(ctx, &path, flags, "node:fs.writeFile", &mut access)?;
     let vfs = tuki_core::vfs::current(ctx)?;
 
     ops::spawn(ctx, async move {

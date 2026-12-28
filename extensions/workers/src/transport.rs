@@ -517,9 +517,28 @@ pub struct WorkerContext {
     tsconfig_path: Option<PathBuf>,
     vfs: Option<Arc<tuki_core::vfs::Vfs>>,
     permissions: tuki_core::permissions::PermissionsContainer,
+    permission_stack_trace_limit: usize,
+    stack_trace_limit: usize,
+    warning_formatter: Option<tuki_core::stdio::WarningFormatter>,
 }
 
 impl WorkerContext {
+    pub fn warning_formatter(&self) -> Option<tuki_core::stdio::WarningFormatter> {
+        self.warning_formatter.clone()
+    }
+
+    pub fn worker_id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn permission_stack_trace_limit(&self) -> usize {
+        self.permission_stack_trace_limit
+    }
+
+    pub fn stack_trace_limit(&self) -> usize {
+        self.stack_trace_limit
+    }
+
     /// The policy derived from the spawning runtime.
     pub fn permissions(&self) -> tuki_core::permissions::PermissionsContainer {
         self.permissions.clone()
@@ -1042,6 +1061,19 @@ pub fn spawn_worker<'js>(
     let sloppy_imports = resolver::sloppy_imports(ctx)?;
     let tsconfig_path = resolver::tsconfig_path(ctx)?;
     let vfs = tuki_core::vfs::current(ctx)?;
+    let (permission_stack_trace_limit, stack_trace_limit) = state::with_state(ctx, |state| {
+        use tuki_core::permissions::{ErrorStackTraceLimit, PermissionStackTraceLimit};
+        Ok((
+            state
+                .get::<PermissionStackTraceLimit>()
+                .map(|limit| limit.0)
+                .unwrap_or(10),
+            state
+                .get::<ErrorStackTraceLimit>()
+                .map(|limit| limit.0)
+                .unwrap_or(10),
+        ))
+    })?;
     let thread_id = NEXT_THREAD
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::message("Worker thread ID exhausted"))?;
@@ -1061,6 +1093,9 @@ pub fn spawn_worker<'js>(
         tsconfig_path,
         vfs,
         permissions,
+        permission_stack_trace_limit,
+        stack_trace_limit,
+        warning_formatter: tuki_core::stdio::warning_formatter(ctx),
     };
     let control = Arc::new(Control::default());
     let stop = control.clone();

@@ -45,11 +45,15 @@ struct FetchHandler {
 
 /// A revocable cross-thread interrupt capability. It never grants access to JS values.
 #[derive(Clone)]
-pub struct InterruptHandle(Arc<Mutex<Option<usize>>>);
+pub struct InterruptHandle {
+    vm: Arc<Mutex<Option<usize>>>,
+    prompts: crate::permissions::PromptCancellation,
+}
 
 impl InterruptHandle {
     pub fn request(&self) {
-        let slot = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        self.prompts.cancel();
+        let slot = self.vm.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(address) = *slot {
             // SAFETY: Tuki revokes the slot under this same lock before destroying
             // the VM. LibJS explicitly permits request_interrupt on other threads.
@@ -110,6 +114,11 @@ impl Tuki {
         let event_loop = EventLoop::new();
         let source_maps = source_map::new_state();
         initial_state.insert_initial(permissions);
+        static NEXT_RUNTIME_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        initial_state.insert_initial(crate::permissions::RuntimeIdentity(runtime_id));
+        let prompts = crate::permissions::PromptCancellation::default();
+        initial_state.insert_initial(prompts.clone());
         let state = Rc::new(initial_state);
 
         HostState::set_services(
@@ -126,8 +135,10 @@ impl Tuki {
         loader::install(engine.vm());
 
         // From here on, Drop releases whatever a failed initialization retained.
-        let interrupt =
-            InterruptHandle(Arc::new(Mutex::new(Some(engine.vm() as *const _ as usize))));
+        let interrupt = InterruptHandle {
+            vm: Arc::new(Mutex::new(Some(engine.vm() as *const _ as usize))),
+            prompts,
+        };
         let runtime = Self {
             state,
             resolution,
@@ -142,6 +153,13 @@ impl Tuki {
         runtime.engine.with(|ctx| -> Result<()> {
             let configure = (|| -> values::Result<()> {
                 let global = ctx.global()?;
+                if let Ok(limit) = runtime
+                    .state
+                    .get::<crate::permissions::ErrorStackTraceLimit>()
+                {
+                    let error: Object = global.get("Error")?;
+                    error.set("stackTraceLimit", limit.0 as f64)?;
+                }
                 if let Some(seed) = random_seed {
                     // SplitMix64 is deterministic on every target. Only the explicitly
                     // seeded Math.random path is replaced; crypto keeps its OS CSPRNG.
@@ -531,9 +549,10 @@ impl Tuki {
 
 impl Drop for Tuki {
     fn drop(&mut self) {
+        self.interrupt.prompts.cancel();
         *self
             .interrupt
-            .0
+            .vm
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
         let vm = self.engine.vm();
@@ -573,6 +592,16 @@ pub struct RuntimeBuilder {
 }
 
 impl RuntimeBuilder {
+    /// Set the initial Error.stackTraceLimit in this runtime's realms.
+    pub fn stack_trace_limit(self, limit: usize) -> Self {
+        self.state(crate::permissions::ErrorStackTraceLimit(limit))
+    }
+
+    /// Configure trusted permission stack capture independently of JavaScript errors.
+    pub fn permission_stack_trace_limit(self, limit: usize) -> Self {
+        self.state(crate::permissions::PermissionStackTraceLimit(limit))
+    }
+
     /// Serve paths below the embedded root from `vfs`, the application of a standalone
     /// executable. Workers inherit it.
     pub fn vfs(mut self, vfs: Option<Arc<Vfs>>) -> Self {

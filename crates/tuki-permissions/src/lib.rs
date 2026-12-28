@@ -5,14 +5,45 @@
 //! execute outside of this policy.
 
 use std::{
+    cell::Cell,
     fmt, io,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
+
+mod cancellation;
+pub use cancellation::{CancellationRegistration, PromptCancellation, PromptScope};
 
 /// Serializes path authorization and path mutation by restricted Tuki runtimes.
 /// This is not protection against other host code or external processes.
 pub static PATH_GATE: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    // Covers all policies on this thread, including independent policies sharing
+    // a custom prompter. Other threads still serialize through their policy gate.
+    static PROMPT_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PromptGuard;
+
+impl PromptGuard {
+    fn enter() -> Option<Self> {
+        PROMPT_ACTIVE.with(|active| {
+            if active.get() {
+                return None;
+            }
+
+            active.set(true);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        PROMPT_ACTIVE.with(|active| active.set(false));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PermissionKind {
@@ -601,15 +632,38 @@ pub struct PermissionFrame {
 
 #[derive(Debug, Clone)]
 pub struct PermissionRequest {
+    pub cancellation: PromptCancellation,
+    pub runtime_id: Option<u64>,
+    pub worker_id: Option<u32>,
     pub descriptor: PermissionDescriptor,
     pub api_name: Option<String>,
     pub stack: Vec<PermissionFrame>,
 }
 
+/// Trusted origin information, collected independently of CLI presentation.
+#[derive(Debug, Clone, Default)]
+pub struct PermissionOrigin {
+    pub cancellation: PromptCancellation,
+    pub api_name: Option<String>,
+    pub stack: Vec<PermissionFrame>,
+    pub runtime_id: Option<u64>,
+    pub worker_id: Option<u32>,
+}
+
+impl From<(Option<String>, Vec<PermissionFrame>)> for PermissionOrigin {
+    fn from((api_name, stack): (Option<String>, Vec<PermissionFrame>)) -> Self {
+        Self {
+            api_name,
+            stack,
+            ..Self::default()
+        }
+    }
+}
+
 /// The host owns the prompt UI. Called without the policy lock held. A prompter
 /// may be shared by independent policies and needs to serialize its own UI.
-/// Prompts for one policy are serialized. A prompter must not recursively
-/// request a new permission on that policy; queries are safe.
+/// Prompts for one policy are serialized. Recursive requests may use existing
+/// grants, but requests requiring another decision fail closed without prompting.
 pub trait PermissionPrompter: Send + Sync {
     fn prompt(&self, request: &PermissionRequest) -> PermissionDecision;
 }
@@ -634,9 +688,23 @@ struct Policy {
 struct Inner {
     policy: Mutex<Policy>,
     prompter: Option<Arc<dyn PermissionPrompter>>,
-    prompt_gate: Mutex<()>,
+    prompt_gate: Mutex<bool>,
+    prompt_changed: Condvar,
     parent: Option<PermissionsContainer>,
     enabled: bool,
+}
+
+struct PromptGate<'a>(&'a Inner);
+
+impl Drop for PromptGate<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .prompt_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = false;
+        self.0.prompt_changed.notify_all();
+    }
 }
 
 /// One runtime's mutable policy. Cloning the container shares decisions with
@@ -652,7 +720,8 @@ impl Default for PermissionsContainer {
             inner: Arc::new(Inner {
                 policy: Mutex::new(Policy::default()),
                 prompter: None,
-                prompt_gate: Mutex::new(()),
+                prompt_gate: Mutex::new(false),
+                prompt_changed: Condvar::new(),
                 parent: None,
                 enabled: false,
             }),
@@ -770,7 +839,8 @@ impl PermissionsContainer {
             inner: Arc::new(Inner {
                 policy: Mutex::new(policy),
                 prompter: None,
-                prompt_gate: Mutex::new(()),
+                prompt_gate: Mutex::new(false),
+                prompt_changed: Condvar::new(),
                 parent: Some(self.clone()),
                 enabled: true,
             }),
@@ -789,6 +859,14 @@ impl PermissionsContainer {
         &self,
         descriptor: &PermissionDescriptor,
         context: impl FnOnce() -> (Option<String>, Vec<PermissionFrame>),
+    ) -> PermissionStatus {
+        self.request_with_metadata(descriptor, || context().into())
+    }
+
+    pub fn request_with_metadata(
+        &self,
+        descriptor: &PermissionDescriptor,
+        context: impl FnOnce() -> PermissionOrigin,
     ) -> PermissionStatus {
         if descriptor.kind == PermissionKind::Net {
             let mut context = Some(context);
@@ -809,7 +887,7 @@ impl PermissionsContainer {
     fn request_single(
         &self,
         descriptor: &PermissionDescriptor,
-        context: impl FnOnce() -> (Option<String>, Vec<PermissionFrame>),
+        context: impl FnOnce() -> PermissionOrigin,
     ) -> PermissionStatus {
         let status = self.query(descriptor);
         if status.state != PermissionState::Prompt {
@@ -823,26 +901,60 @@ impl PermissionsContainer {
         let Some(prompter) = &self.inner.prompter else {
             return status;
         };
+
+        // Enter before either the serialization lock or host-supplied context
+        // collection. Both may otherwise re-enter a permission decision.
+        let Some(_prompt) = PromptGuard::enter() else {
+            return PermissionStatus::new(PermissionState::Denied, status.partial);
+        };
+
         // A waiting worker must recheck after the previous prompt settles.
         // Never hold the policy lock while invoking host code.
-        let _gate = self
+        let origin = context();
+        let inner = self.inner.clone();
+        let _cancelled = origin.cancellation.on_cancel(move || {
+            let _gate = inner
+                .prompt_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            inner.prompt_changed.notify_all();
+        });
+        let mut gate = self
             .inner
             .prompt_gate
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|error| error.into_inner());
+        while *gate && !origin.cancellation.is_cancelled() {
+            gate = self
+                .inner
+                .prompt_changed
+                .wait(gate)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        if origin.cancellation.is_cancelled() {
+            return PermissionStatus::new(PermissionState::Denied, status.partial);
+        }
+        *gate = true;
+        drop(gate);
+        let _gate = PromptGate(&self.inner);
         let status = self.query(descriptor);
         if status.state != PermissionState::Prompt {
             return status;
         }
         let revision = self.lock().revision;
-        let (api_name, stack) = context();
         let decision = prompter.prompt(&PermissionRequest {
+            cancellation: origin.cancellation.clone(),
             descriptor: descriptor.clone(),
-            api_name,
-            stack,
+            api_name: origin.api_name,
+            stack: origin.stack,
+            runtime_id: origin.runtime_id,
+            worker_id: origin.worker_id,
         });
 
         let mut policy = self.lock();
+        if origin.cancellation.is_cancelled() {
+            return PermissionStatus::new(PermissionState::Denied, status.partial);
+        }
         // Another thread may have decided while the host was prompting.
         let status = self.status(&policy, descriptor);
         if (status.state != PermissionState::Prompt || policy.revision != revision)
@@ -968,7 +1080,8 @@ impl PermissionsBuilder {
             inner: Arc::new(Inner {
                 policy: Mutex::new(self.policy),
                 prompter: None,
-                prompt_gate: Mutex::new(()),
+                prompt_gate: Mutex::new(false),
+                prompt_changed: Condvar::new(),
                 parent: Some(parent.clone()),
                 enabled: true,
             }),
@@ -980,7 +1093,8 @@ impl PermissionsBuilder {
             inner: Arc::new(Inner {
                 policy: Mutex::new(self.policy),
                 prompter: self.prompter,
-                prompt_gate: Mutex::new(()),
+                prompt_gate: Mutex::new(false),
+                prompt_changed: Condvar::new(),
                 parent: None,
                 enabled: true,
             }),
@@ -1069,6 +1183,168 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn recursive_prompts_fail_closed_across_shared_and_independent_policies() {
+        struct RecursivePrompt {
+            policies: Arc<Mutex<Vec<PermissionsContainer>>>,
+        }
+
+        impl PermissionPrompter for RecursivePrompt {
+            fn prompt(&self, _: &PermissionRequest) -> PermissionDecision {
+                let policies = self.policies.lock().unwrap().clone();
+
+                for policy in policies {
+                    assert!(
+                        policy
+                            .check(&desc(PermissionKind::Env, "ALLOWED"), || {
+                                panic!("authorized operations must not collect prompt metadata")
+                            })
+                            .is_ok()
+                    );
+                    assert!(
+                        policy
+                            .check(&desc(PermissionKind::Env, "RECURSIVE"), || {
+                                panic!("recursive operations must not collect prompt metadata")
+                            })
+                            .is_err()
+                    );
+                    assert_eq!(
+                        policy.query(&desc(PermissionKind::Env, "RECURSIVE")).state,
+                        PermissionState::Prompt,
+                    );
+                }
+
+                PermissionDecision::Allow
+            }
+        }
+
+        let policies = Arc::new(Mutex::new(Vec::new()));
+        let build = || {
+            PermissionsContainer::builder()
+                .allow(desc(PermissionKind::Env, "ALLOWED"))
+                .prompter(RecursivePrompt {
+                    policies: policies.clone(),
+                })
+                .build()
+        };
+        let first = build();
+        let second = build();
+        *policies.lock().unwrap() = vec![first.clone(), first.inherit(), second.clone()];
+
+        assert!(
+            first
+                .check(&desc(PermissionKind::Env, "FIRST"), || (None, vec![]))
+                .is_ok()
+        );
+        assert!(
+            second
+                .check(&desc(PermissionKind::Env, "SECOND"), || (None, vec![]))
+                .is_ok()
+        );
+
+        // The custom prompter deliberately owns policies for this test only.
+        policies.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn prompt_recursion_state_is_restored_after_panics() {
+        struct PanicOnce(AtomicUsize);
+
+        impl PermissionPrompter for PanicOnce {
+            fn prompt(&self, _: &PermissionRequest) -> PermissionDecision {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("custom prompter failed");
+                }
+
+                PermissionDecision::Allow
+            }
+        }
+
+        let policy = PermissionsContainer::builder()
+            .prompter(PanicOnce(AtomicUsize::new(0)))
+            .build();
+        let resource = desc(PermissionKind::Env, "KEY");
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy.request(&resource, || (None, vec![]));
+        }));
+
+        assert!(panic.is_err());
+        assert_eq!(policy.query(&resource).state, PermissionState::Prompt);
+        assert!(policy.request(&resource, || (None, vec![])).granted());
+    }
+
+    #[test]
+    fn interruption_wakes_serialization_waiters_and_discards_late_approval() {
+        use std::sync::mpsc;
+
+        struct BlockingPrompt {
+            calls: AtomicUsize,
+            entered: mpsc::Sender<()>,
+        }
+        impl PermissionPrompter for BlockingPrompt {
+            fn prompt(&self, request: &PermissionRequest) -> PermissionDecision {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let (send, receive) = mpsc::channel();
+                    let _cancelled = request.cancellation.on_cancel(move || {
+                        let _ = send.send(());
+                    });
+                    self.entered.send(()).unwrap();
+                    receive.recv().unwrap();
+                }
+                PermissionDecision::Allow
+            }
+        }
+        let (send, receive) = mpsc::channel();
+        let policy = PermissionsContainer::builder()
+            .prompter(BlockingPrompt {
+                calls: AtomicUsize::new(0),
+                entered: send,
+            })
+            .build();
+        let first = PromptCancellation::default();
+        let second = PromptCancellation::default();
+        std::thread::scope(|scope| {
+            let first_request = scope.spawn(|| {
+                policy.request_with_metadata(&desc(PermissionKind::Env, "FIRST"), || {
+                    PermissionOrigin {
+                        cancellation: first.clone(),
+                        ..Default::default()
+                    }
+                })
+            });
+            receive.recv().unwrap();
+            let (entered, entering) = mpsc::channel();
+            let policy = &policy;
+            let cancellation = &second;
+            let second_request = scope.spawn(move || {
+                policy.request_with_metadata(&desc(PermissionKind::Env, "SECOND"), || {
+                    entered.send(()).unwrap();
+                    PermissionOrigin {
+                        cancellation: cancellation.clone(),
+                        ..Default::default()
+                    }
+                })
+            });
+            entering.recv().unwrap();
+            second.cancel();
+            assert_eq!(
+                second_request.join().unwrap().state,
+                PermissionState::Denied
+            );
+            first.cancel();
+            assert_eq!(first_request.join().unwrap().state, PermissionState::Denied);
+        });
+        assert_eq!(
+            policy.query(&desc(PermissionKind::Env, "FIRST")).state,
+            PermissionState::Prompt
+        );
+        assert!(
+            policy
+                .request(&desc(PermissionKind::Env, "THIRD"), || (None, vec![]))
+                .granted()
+        );
     }
 
     #[test]

@@ -3,6 +3,26 @@
 //! FromArg, or opt in to generated checks using the op macro.
 pub use tuki_permissions::*;
 
+/// Maximum number of source frames retained for a permission decision.
+/// Independent of JavaScript's mutable Error.stackTraceLimit.
+#[derive(Clone, Copy)]
+pub struct PermissionStackTraceLimit(pub usize);
+
+/// Initial JavaScript error stack limit for each realm in a runtime.
+#[derive(Clone, Copy)]
+pub struct ErrorStackTraceLimit(pub usize);
+
+pub(crate) struct RuntimeIdentity(pub u64);
+
+/// Worker identity supplied by the trusted worker runtime factory.
+pub struct WorkerIdentity(pub u32);
+
+impl Default for PermissionStackTraceLimit {
+    fn default() -> Self {
+        Self(10)
+    }
+}
+
 use crate::{
     module_loader::source_map,
     state,
@@ -28,12 +48,42 @@ pub fn origin(ctx: Ctx<'_>, api: &str) -> (Option<String>, Vec<PermissionFrame>)
     )
 }
 
+pub fn capture_origin(ctx: Ctx<'_>, api: &str) -> PermissionOrigin {
+    let (runtime_id, worker_id) = state::with_state(ctx, |state| {
+        Ok((
+            state
+                .get::<RuntimeIdentity>()
+                .ok()
+                .map(|identity| identity.0),
+            state
+                .get::<WorkerIdentity>()
+                .ok()
+                .map(|identity| identity.0),
+        ))
+    })
+    .unwrap_or_default();
+    let (api_name, stack) = origin(ctx, api);
+    PermissionOrigin {
+        cancellation: state::with_state(ctx, |state| {
+            Ok(state
+                .get::<PromptCancellation>()
+                .map(|cancellation| cancellation.clone())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default(),
+        api_name,
+        stack,
+        runtime_id,
+        worker_id,
+    }
+}
+
 pub fn request(
     ctx: Ctx<'_>,
     descriptor: &PermissionDescriptor,
     api: &str,
 ) -> Result<PermissionStatus> {
-    Ok(current(ctx)?.request(descriptor, || origin(ctx, api)))
+    Ok(current(ctx)?.request_with_metadata(descriptor, || capture_origin(ctx, api)))
 }
 
 fn denied(ctx: Ctx<'_>, error: PermissionDenied) -> Error {
@@ -62,9 +112,11 @@ fn denied(ctx: Ctx<'_>, error: PermissionDenied) -> Error {
 }
 
 pub fn check(ctx: Ctx<'_>, descriptor: &PermissionDescriptor, api: &str) -> Result<()> {
-    current(ctx)?
-        .check(descriptor, || origin(ctx, api))
-        .map_err(|error| denied(ctx, error))
+    if request(ctx, descriptor, api)?.granted() {
+        Ok(())
+    } else {
+        Err(denied(ctx, PermissionDenied(descriptor.clone())))
+    }
 }
 
 pub fn check_category(ctx: Ctx<'_>, kind: PermissionKind, api: &str) -> Result<()> {
@@ -88,9 +140,14 @@ pub fn check_path(
     }
     let descriptor = PermissionDescriptor::new_path(kind, resource, access)
         .map_err(|error| Error::message(error.to_string()).with_code("ERR_ACCESS_DENIED"))?;
-    permissions
-        .check(&descriptor, || origin(ctx, api))
-        .map_err(|error| denied(ctx, error))
+    if permissions
+        .request_with_metadata(&descriptor, || capture_origin(ctx, api))
+        .granted()
+    {
+        Ok(())
+    } else {
+        Err(denied(ctx, PermissionDenied(descriptor)))
+    }
 }
 
 /// A checked path (or an unresolved loader/command name, which needs a whole

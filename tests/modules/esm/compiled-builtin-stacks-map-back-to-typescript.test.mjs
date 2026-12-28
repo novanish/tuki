@@ -12,7 +12,7 @@ test('compiled builtin stacks map back to typescript', async () => {
         equal(error.name, 'TypeError');
     }
 
-    assert(stack.includes('crates/tuki-core/src/js/core/microtasks.ts:8:15'), stack);
+    assert(stack.includes('ext:core/microtasks.ts:8:15'), stack);
     assert(stack.includes('queueMicrotask'), stack);
     assert(!stack.includes('OUT_DIR'), stack);
 
@@ -25,7 +25,8 @@ test('compiled builtin stacks map back to typescript', async () => {
         constructorStack = error.stack;
     }
 
-    assert(constructorStack.includes('extensions/console/js/console.ts:'), constructorStack);
+    assert(constructorStack.includes('ext:console/console.ts:'), constructorStack);
+    assert(!constructorStack.includes('/extensions/'), constructorStack);
 
     const { Writable } = await import('stream');
     let trace;

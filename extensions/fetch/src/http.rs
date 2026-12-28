@@ -504,7 +504,7 @@ fn net_descriptor(
 struct RedirectOptions {
     mode: String,
     permission: tuki_core::permissions::PermissionsContainer,
-    origin: (Option<String>, Vec<tuki_core::permissions::PermissionFrame>),
+    origin: tuki_core::permissions::PermissionOrigin,
     client_options: ClientOptions,
 }
 
@@ -589,10 +589,19 @@ async fn request(
             let descriptor = net_descriptor(&next)?;
             let policy = permission.clone();
             let origin = origin.clone();
-            tokio::task::spawn_blocking(move || policy.check(&descriptor, || origin))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
+            tokio::task::spawn_blocking(move || {
+                if policy
+                    .request_with_metadata(&descriptor, || origin)
+                    .granted()
+                {
+                    Ok(())
+                } else {
+                    Err(tuki_core::permissions::PermissionDenied(descriptor))
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
         }
 
         let rewrite = (matches!(status, 301 | 302) && method == Method::POST)
@@ -686,7 +695,7 @@ pub fn fetch_send<'js>(
     }
     validate_url(&url).map_err(Error::type_error)?;
     let permission = tuki_core::permissions::current(ctx)?;
-    let origin = if permission.is_enabled() {
+    let mut origin = if permission.is_enabled() {
         let host = url
             .host_str()
             .ok_or_else(|| Error::type_error("Missing HTTP host"))?;
@@ -694,10 +703,12 @@ pub fn fetch_send<'js>(
             .port_or_known_default()
             .ok_or_else(|| Error::type_error("Missing HTTP port"))?;
         tuki_core::permissions::check_net_connect(ctx, host, port, "fetch")?;
-        tuki_core::permissions::origin(ctx, "fetch redirect")
+        tuki_core::permissions::capture_origin(ctx, "fetch")
     } else {
-        (None, Vec::new())
+        Default::default()
     };
+    let scope = origin.cancellation.scope();
+    origin.cancellation = scope.cancellation();
     let body = body.map(|bytes| Bytes::from(bytes.0));
     let tls: Option<NativeObject<'js, tuki_tls::Config>> = options.get("tls")?;
     let tls = tls
@@ -725,10 +736,12 @@ pub fn fetch_send<'js>(
         if abort.aborted.load(Ordering::Acquire) {
             return Err("Fetch aborted".to_owned());
         }
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = abort.notify.notified() => Err("Fetch aborted".to_owned()),
             result = request(client, url, method, headers, body, replayable, RedirectOptions { mode: redirect, permission, origin, client_options }) => result,
-        }
+        };
+        drop(scope);
+        result
     })
 }

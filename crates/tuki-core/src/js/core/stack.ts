@@ -10,6 +10,8 @@ const {
     WeakMap,
     ArrayPrototypeMap,
     ObjectDefineProperty,
+    ObjectGetOwnPropertyDescriptor,
+    ObjectPrototypeHasOwnProperty,
     ObjectIsExtensible,
     ReflectApply,
     WeakMapPrototypeDelete,
@@ -259,16 +261,18 @@ ObjectDefineProperty(NativeError, 'captureStackTrace', {
             throw new TypeError('Cannot define property stack, object is not extensible');
         }
 
-        const limit = NativeError.stackTraceLimit;
+        const descriptor = ObjectGetOwnPropertyDescriptor(NativeError, 'stackTraceLimit');
+        const limit =
+            descriptor !== undefined && ObjectPrototypeHasOwnProperty(descriptor, 'value')
+                ? descriptor.value
+                : undefined;
 
-        if (typeof limit !== 'number') {
-            defineStack(target, undefined);
-            return;
+        if (typeof limit === 'number') {
+            const frames = captureStackFrames(constructorOpt, limit);
+            WeakMapPrototypeSet(capturedFrames, target, frames);
+        } else {
+            WeakMapPrototypeDelete(capturedFrames, target);
         }
-
-        const frames = captureStackFrames(constructorOpt, limit);
-
-        WeakMapPrototypeSet(capturedFrames, target, frames);
         WeakMapPrototypeDelete(formattedStacks, target);
         ObjectDefineProperty(target, 'stack', {
             get: capturedStack,

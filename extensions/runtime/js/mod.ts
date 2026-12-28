@@ -5,9 +5,25 @@ import {
     requestPermission,
     requestPermissionAsync,
     revokePermission,
+    sleepAsync,
+    sleepSync as nativeSleepSync,
 } from 'tuki:runtime/ops';
 
-const { ObjectFreeze, TypeError } = primordials;
+const { ObjectFreeze, PromiseReject, TypeError } = primordials;
+
+/** Wait asynchronously for a finite number of milliseconds, rounded down. */
+export function sleep(milliseconds: number): Promise<void> {
+    try {
+        return sleepAsync(milliseconds);
+    } catch (error) {
+        return PromiseReject(error);
+    }
+}
+
+/** Block this runtime thread for a finite number of milliseconds, rounded down. */
+export function sleepSync(milliseconds: number): void {
+    nativeSleepSync(milliseconds);
+}
 
 export type PermissionDescriptor =
     | { name: 'read' | 'write' | 'ffi' | 'addons' | 'import'; path?: string }
@@ -108,6 +124,6 @@ export const permissions = ObjectFreeze({
     },
 });
 
-const Tuki = ObjectFreeze({ permissions });
+const Tuki = ObjectFreeze({ permissions, sleep, sleepSync });
 
 export default Tuki;

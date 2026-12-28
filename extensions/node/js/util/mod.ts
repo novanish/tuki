@@ -3,6 +3,7 @@ export { types };
 import { captureStackFrames, commonjsBuiltin, mapStackFrames } from 'tuki:core/ops';
 import { deepEqual as compareDeep } from 'tuki:node/comparisons';
 import { primordials } from 'tuki:core/primordials';
+import { internalEnvironment } from 'tuki:node/environment';
 import {
     codedError,
     invalidArgType,
@@ -11,12 +12,8 @@ import {
     validateInteger,
     validateObject,
 } from 'tuki:node/errors';
-import {
-    consoleColorsEnabled,
-    parseEnvEntries,
-    queueNextTick,
-    utilSystemErrors,
-} from 'tuki:node/ops';
+import { parseEnvEntries, queueNextTick, utilSystemErrors } from 'tuki:node/ops';
+import { consoleColorsEnabled } from 'tuki:node/tty-color';
 import { MIMEType, MIMEParams } from 'tuki:node/mime';
 import { format, formatWithOptions, inspect, stripVTControlCharacters } from 'tuki:node/inspect';
 export type { InspectOptions } from 'tuki:node/inspect';
@@ -244,8 +241,8 @@ let debugPattern: RegExp | undefined;
 function debugEnabled(section: string): boolean {
     if (debugPattern === undefined) {
         const raw =
-            primordials.ObjectGetOwnPropertyDescriptor(processObject().env, 'NODE_DEBUG')?.value ??
-            '';
+            primordials.ObjectGetOwnPropertyDescriptor(internalEnvironment(), 'NODE_DEBUG')
+                ?.value ?? '';
         let pattern = '';
         // NODE_DEBUG accepts comma-separated glob patterns. Escape regexp syntax
         // before expanding '*', so environment text is not treated as regex code.

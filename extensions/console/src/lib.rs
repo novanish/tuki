@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, Read, Write};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -51,10 +51,29 @@ fn read_line(message: String) -> Result<Option<String>> {
         stdout.flush()?;
     }
 
-    let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line)? == 0 {
+    let mut bytes = Vec::new();
+    loop {
+        // Each broker callback performs one read. A pending line collector must
+        // also hand off a raw decision byte when a worker opens a prompt.
+        let chunk = tuki_core::terminal_input::read(|| {
+            let mut byte = [0];
+            let count = io::stdin().read(&mut byte)?;
+            Ok(byte[..count].to_vec())
+        })?;
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk[0] == b'\n';
+        bytes.extend(chunk);
+        if newline {
+            break;
+        }
+    }
+    if bytes.is_empty() {
         return Ok(None);
     }
+    let mut line = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     if line.ends_with('\n') {
         line.pop();

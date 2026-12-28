@@ -484,7 +484,40 @@ pub fn fd_sync<'js>(
         name(&operation).ok_or_else(|| Error::type_error("Invalid descriptor operation"))?;
     let entry = entry(&table(ctx)?, fd, syscall).map_err(|e| e.throw(ctx))?;
     check_descriptor(ctx, &entry, &operation)?;
-    Outcome(execute(entry, &operation, pos, a, b, bytes).map_err(|e| err(e, syscall))).into_js(ctx)
+    let result = if fd == 0 && matches!(operation.as_str(), "read" | "readFile") {
+        read_stdin(entry, &operation, pos, a)
+    } else {
+        execute(entry, &operation, pos, a, b, bytes)
+    };
+    Outcome(result.map_err(|e| err(e, syscall))).into_js(ctx)
+}
+
+fn read_stdin(entry: Entry, operation: &str, pos: f64, length: f64) -> io::Result<Output> {
+    let mut data = Vec::new();
+    loop {
+        let chunk = tuki_core::terminal_input::read(|| {
+            match execute(
+                entry.clone(),
+                "read",
+                pos,
+                if operation == "read" {
+                    length
+                } else {
+                    65_536.0
+                },
+                0.0,
+                Bytes(Vec::new()),
+            )? {
+                Output::Data(bytes) => Ok(bytes.0),
+                _ => unreachable!("read operations return bytes"),
+            }
+        })?;
+        let eof = chunk.is_empty();
+        data.extend(chunk);
+        if operation == "read" || eof {
+            return Ok(Output::Data(Bytes(data)));
+        }
+    }
 }
 #[op]
 pub fn fd_async<'js>(

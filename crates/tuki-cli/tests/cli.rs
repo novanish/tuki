@@ -112,6 +112,154 @@ fn execute_command_with_input(mut command: Command, input: Option<&[u8]>) -> Out
 }
 
 #[test]
+fn stack_limit_arguments_validate_and_initialize_independent_realms() {
+    for flag in ["--stack-trace-limit", "--permission-stack-trace-limit"] {
+        for value in ["-1", "1.5", "NaN", "Infinity", "", "184467440737095516160"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_tuki"))
+                .arg(format!("{flag}={value}"))
+                .args(["--eval", "throw Error('must not execute')"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains(flag), "{error}");
+            assert!(!error.contains("must not execute"), "{error}");
+        }
+    }
+    let source = r#"
+        const vm = require('node:vm');
+        if (Error.stackTraceLimit !== 20) throw Error('Wrong main limit');
+        Error.stackTraceLimit = 1;
+        const context = vm.createContext({});
+        if (vm.runInContext('Error.stackTraceLimit', context) !== 20) throw Error('Wrong realm limit');
+        if (!process.execArgv.includes('--stack-trace-limit=20')) throw Error('Missing execArgv');
+        if (!process.execArgv.includes('--permission-stack-trace-limit=0')) throw Error('Missing permission execArgv');
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_tuki"))
+        .args([
+            "--stack-trace-limit=20",
+            "--permission-stack-trace-limit=0",
+            "--eval",
+            source,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn noninteractive_permissions_deny_without_consuming_redirected_input() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tuki"));
+    command
+        .args(["--permissions", "--eval", "process.env.HOME"])
+        .env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR");
+    let output = execute_command_with_input(command, Some(b"y\n"));
+    let error = String::from_utf8(output.stderr).unwrap();
+
+    assert!(!output.status.success());
+    assert!(error.contains("Requires env access to HOME"), "{error}");
+    assert!(!error.contains("Allow?"), "{error}");
+    assert!(!error.contains('\x1b'), "{error}");
+}
+
+#[test]
+fn diagnostic_colors_and_warning_configuration_never_need_environment_permissions() {
+    for (variable, value, colored) in [
+        ("NO_COLOR", "1", false),
+        ("FORCE_COLOR", "1", true),
+        ("TERM", "dumb", false),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tuki"))
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env(variable, value)
+            .args([
+                "--deny-env",
+                "--eval",
+                "console.log('response'); process.emitWarning('warning marker')",
+            ])
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{error}");
+        assert!(error.contains("warning marker"), "{error}");
+        assert_eq!(error.contains('\x1b'), colored, "{error}");
+        assert!(!error.contains("ERR_ACCESS_DENIED"), "{error}");
+    }
+}
+
+#[test]
+fn printing_http_responses_does_not_request_environment_permissions() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = br#"{"id":1,"title":"response"}"#;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+
+    let script = Script::new(&format!(
+        "const res = await fetch('http://127.0.0.1:{port}/posts/1');\nconst data = await res.json();\nconsole.log(data);\n"
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_tuki"))
+        .env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR")
+        .args([
+            "--permissions",
+            &format!("--allow-net-connect=127.0.0.1:{port}"),
+            "--deny-env",
+            "--no-prompt",
+        ])
+        .arg(&script.0)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("response"), "{stdout}");
+    assert!(!stderr.contains("Requires env"), "{stderr}");
+    assert!(!stderr.contains("Allow?"), "{stderr}");
+}
+
+#[test]
+fn replaced_warning_streams_receive_plain_messages() {
+    let output = Command::new(env!("CARGO_BIN_EXE_tuki"))
+        .env("FORCE_COLOR", "1")
+        .args([
+            "--eval",
+            r#"
+            const original = process.stderr.write;
+            const messages = [];
+            process.stderr.write = function (message) {
+                messages.push(String(message));
+                return true;
+            };
+            process.emitWarning('intercepted warning');
+            setImmediate(() => {
+                process.stderr.write = original;
+                if (messages.length !== 1 || !messages[0].includes('intercepted warning')) {
+                    throw Error('Application warning stream was bypassed');
+                }
+                if (messages[0].includes('\x1b')) throw Error('Native diagnostic colors leaked');
+            });
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
 fn bare_invocation_starts_repl_and_serializes_awaited_commands() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tuki"));
 
@@ -964,7 +1112,13 @@ fn cli_still_parses_runtime_flags_before_the_entrypoint() {
         .output()
         .unwrap();
     assert!(help.status.success(), "{help:?}");
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: tuki"));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("Usage: tuki"));
+    assert!(help_text.contains("--stack-trace-limit"), "{help_text}");
+    assert!(
+        help_text.contains("--permission-stack-trace-limit"),
+        "{help_text}"
+    );
     let version = Command::new(env!("CARGO_BIN_EXE_tuki"))
         .arg("--version")
         .output()

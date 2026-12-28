@@ -45,6 +45,8 @@ tuki --enable-source-maps application.mjs
 tuki --no-enable-source-maps application.mjs
 tuki --random-seed=42 application.mjs
 tuki --expose-gc application.mjs
+tuki --stack-trace-limit=20 application.mjs
+tuki --permission-stack-trace-limit=10 --permissions application.mjs
 tuki --localstorage-file=./storage.db application.mjs
 tuki --eval 'console.log(42)'
 tuki --print '6 * 7'
@@ -89,6 +91,19 @@ script. See [standalone executables](/docs/compile).
 
 `process.versions.tuki` identifies Tuki, and `process.versions.libjs` identifies the
 engine revision. [Build diagnostics](/docs/builds) explain commit metadata and panic reports.
+
+## Stack trace limits
+
+`--stack-trace-limit=NUMBER` sets the initial JavaScript error stack limit. The default
+is 10. The value must be a non-negative integer. JavaScript can subsequently set
+`Error.stackTraceLimit`, including `Infinity`. Each error keeps the limit that applied
+when it was created. VM contexts and workers receive the runtime's initial configuration
+and can change their own JavaScript limits.
+
+Permission stacks have a separate limit, `--permission-stack-trace-limit=NUMBER`, also
+10 by default. Set it to 0 to disable permission frame collection. Set the host environment
+variable `TUKI_TRACE_PERMISSIONS=1` to show permission frames in CLI prompts. See
+[interactive permission prompts](/docs/permissions#interactive-prompts).
 
 ## Package scripts
 

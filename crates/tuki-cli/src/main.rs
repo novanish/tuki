@@ -6,11 +6,13 @@ use std::{
 
 mod compile;
 mod config;
+mod diagnostics;
 mod panic;
 mod permissions;
 mod release;
 mod scripts;
 mod standalone;
+mod terminal;
 mod upgrade;
 mod watch;
 
@@ -29,6 +31,14 @@ use tuki_runtime::{
     long_about = None,
 )]
 struct Cli {
+    /// Initial JavaScript error stack frame limit
+    #[arg(long, value_name = "NUMBER", default_value_t = 10)]
+    stack_trace_limit: usize,
+
+    /// Maximum trusted permission stack frames (0 disables collection)
+    #[arg(long, value_name = "NUMBER", default_value_t = 10)]
+    permission_stack_trace_limit: usize,
+
     #[command(flatten)]
     runtime: RuntimeFlags,
 
@@ -323,6 +333,17 @@ fn env_files<'a>(cli: &'a Cli, matches: &clap::ArgMatches) -> Vec<(usize, &'a St
 
 fn runtime_args(cli: &Cli, matches: &clap::ArgMatches) -> Vec<String> {
     let mut flags = Vec::new();
+    for (name, limit) in [
+        ("stack_trace_limit", cli.stack_trace_limit),
+        (
+            "permission_stack_trace_limit",
+            cli.permission_stack_trace_limit,
+        ),
+    ] {
+        if matches.value_source(name) == Some(clap::parser::ValueSource::CommandLine) {
+            flags.push(format!("--{}={limit}", name.replace('_', "-")));
+        }
+    }
     if cli.runtime.jitless {
         flags.push("--jitless".into());
     }
@@ -432,6 +453,11 @@ async fn run(
 ) -> i32 {
     let mut tuki = match tuki_runtime::builder()
         .permissions(policy)
+        .stack_trace_limit(cli.stack_trace_limit)
+        .permission_stack_trace_limit(cli.permission_stack_trace_limit)
+        .state(tuki_runtime::stdio::WarningFormatter::new(
+            diagnostics::runtime_warning,
+        ))
         .state(process_config(cli, file_env, exec_argv))
         .state(ProcessSignalEvents)
         .state(ProcessUmask)
@@ -444,7 +470,7 @@ async fn run(
     {
         Ok(tuki) => tuki,
         Err(err) => {
-            eprintln!("{err}");
+            diagnostics::error(err);
             return 1;
         }
     };
@@ -474,7 +500,7 @@ async fn run(
             return match err {
                 TukiError::Exit(code) => code,
                 err => {
-                    eprintln!("{err}");
+                    diagnostics::error(err);
                     1
                 }
             };
@@ -502,7 +528,7 @@ async fn run(
         Ok(()) => tuki.exit_code().unwrap_or(0),
         Err(TukiError::Exit(code)) => code,
         Err(err) => {
-            eprintln!("{err}");
+            diagnostics::error(err);
             1
         }
     }
@@ -540,7 +566,7 @@ fn main() {
         let code = match upgrade::command(args) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("Upgrade failed: {error}");
+                diagnostics::error(format_args!("Upgrade failed: {error}"));
                 1
             }
         };
@@ -553,14 +579,24 @@ fn main() {
         let code = match compile::command(args) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("Compilation failed: {error}");
+                diagnostics::error(format_args!("Compilation failed: {error}"));
                 1
             }
         };
         std::process::exit(code);
     }
 
-    let matches = Cli::command().get_matches_from(cli_arguments(as_node));
+    let matches = match Cli::command()
+        .color(clap::ColorChoice::Never)
+        .try_get_matches_from(cli_arguments(as_node))
+    {
+        Ok(matches) => matches,
+        Err(error) if error.use_stderr() => {
+            diagnostics::error(error.to_string().trim_start_matches("error: "));
+            std::process::exit(error.exit_code());
+        }
+        Err(error) => error.exit(),
+    };
 
     // SAFETY: This executable owns the process. It reads the host arguments only while
     // starting, before `process.title` or `--title` can change them.
@@ -576,7 +612,7 @@ fn main() {
     )) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("{error}");
+            diagnostics::error(error);
             std::process::exit(1);
         }
     };
@@ -593,20 +629,20 @@ fn main() {
         })) {
         Ok(policy) => policy,
         Err(error) => {
-            eprintln!("{error}");
+            diagnostics::error(error);
             std::process::exit(1);
         }
     };
     if policy.is_enabled() {
-        eprintln!("Warning: permissions are experimental and are not an OS sandbox.");
+        diagnostics::warning("permissions are experimental and are not an OS sandbox.");
         if cli.watch {
-            eprintln!("--watch is not supported with permissions yet");
+            diagnostics::error("--watch is not supported with permissions yet");
             std::process::exit(1);
         }
     }
     if cli.watch {
         let Some(file) = &cli.file else {
-            eprintln!("--watch requires a script file");
+            diagnostics::error("--watch requires a script file");
             std::process::exit(1);
         };
         let mut child_args = runtime_args(&cli, &matches);
@@ -628,7 +664,7 @@ fn main() {
         let code = match result {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("{error}");
+                diagnostics::error(error);
                 1
             }
         };
@@ -637,7 +673,7 @@ fn main() {
     let file_env = match read_env_files(&cli, &matches) {
         Ok(entries) => entries,
         Err(err) => {
-            eprintln!("{err}");
+            diagnostics::error(err);
             std::process::exit(1);
         }
     };
@@ -656,7 +692,7 @@ fn main() {
     let code = match runtime {
         Ok(runtime) => runtime.block_on(run(&cli, &file_env, runtime_args(&cli, &matches), policy)),
         Err(err) => {
-            eprintln!("Failed to start the async runtime: {err}");
+            diagnostics::error(format_args!("Failed to start the async runtime: {err}"));
             1
         }
     };

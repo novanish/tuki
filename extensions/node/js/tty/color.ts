@@ -23,7 +23,8 @@
 // SOFTWARE.
 
 import { lazyModule } from 'tuki:core/lazy';
-import { commonjsBuiltin } from 'tuki:core/ops';
+import { internalEnvironment } from 'tuki:node/environment';
+import { consoleIsTerminal, consoleWindowsColorDepth } from 'tuki:node/ops';
 import { primordials } from 'tuki:core/primordials';
 import { validateInteger } from 'tuki:node/errors';
 
@@ -38,18 +39,20 @@ const {
     ObjectEntries,
     ObjectPrototypeHasOwnProperty: hasOwn,
     RegExpPrototypeExec,
-    StringPrototypeSplit,
     StringPrototypeToLowerCase,
 } = primordials;
 
 type Environment = Record<string, string | undefined>;
 
-let OSRelease: string[] | undefined;
-
 const COLORS_2 = 1;
 const COLORS_16 = 4;
 const COLORS_256 = 8;
 const COLORS_16m = 24;
+
+export function consoleColorsEnabled(): boolean {
+    const env = internalEnvironment();
+    return (env.FORCE_COLOR !== undefined || consoleIsTerminal()) && getColorDepth(env) > 2;
+}
 
 // Some entries were taken from `dircolors`
 // (https://linux.die.net/man/1/dircolors). The corresponding terminals might
@@ -130,20 +133,7 @@ function warnOnDeactivatedColors(env: Environment) {
 }
 
 function windowsColorDepth(): number {
-    if (OSRelease === undefined) {
-        const release = commonjsBuiltin('node:os').release as () => string;
-        OSRelease = StringPrototypeSplit(release(), '.', 3);
-    }
-    // Windows 10 build 10586 is the first Windows release that supports 256
-    // colors. Windows 10 build 14931 is the first release that supports
-    // 16m/TrueColor.
-    if (+OSRelease[0] >= 10) {
-        const build = +OSRelease[2];
-        if (build >= 14931) return COLORS_16m;
-        if (build >= 10586) return COLORS_256;
-    }
-
-    return COLORS_16;
+    return consoleWindowsColorDepth();
 }
 
 function ciColorDepth(env: Environment): number {
@@ -164,9 +154,7 @@ function ciColorDepth(env: Environment): number {
 // The `getColorDepth` API got inspired by multiple sources such as
 // https://github.com/chalk/supports-color,
 // https://github.com/isaacs/color-support.
-export function getColorDepth(
-    env: Environment = primordials.ObjectAssign({}, loadProcess().default.env),
-): number {
+export function getColorDepth(env: Environment = internalEnvironment()): number {
     // Use level 0-3 to support the same levels as `chalk` does. This is done for
     // consistency throughout the ecosystem.
     if (env.FORCE_COLOR !== undefined) {

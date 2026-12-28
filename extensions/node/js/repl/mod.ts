@@ -1,6 +1,6 @@
 import { primordials } from 'tuki:core/primordials';
 import { replImport, replPrepare } from 'tuki:node-stream/ops';
-import { consoleColorsEnabled } from 'tuki:node/ops';
+import { consoleColorsEnabled } from 'tuki:node/tty-color';
 import { codedError, validateFunction, validateObject, validateString } from 'tuki:node/errors';
 import { Interface } from 'node:readline';
 import {

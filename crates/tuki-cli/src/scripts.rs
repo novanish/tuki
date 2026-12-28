@@ -98,7 +98,7 @@ fn parse(arguments: Vec<OsString>) -> Args {
         .into_iter()
         .map(|argument| {
             argument.into_string().unwrap_or_else(|argument| {
-                eprintln!("Invalid UTF-8 in argument {argument:?}");
+                crate::diagnostics::error(format_args!("Invalid UTF-8 in argument {argument:?}"));
                 std::process::exit(2)
             })
         })
@@ -112,7 +112,7 @@ pub fn command(args: impl IntoIterator<Item = OsString>) -> Exit {
     match run(&args) {
         Ok(exit) => exit,
         Err(error) => {
-            eprintln!("{error}");
+            crate::diagnostics::error(error);
             Exit::Code(1)
         }
     }
